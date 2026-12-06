@@ -1,0 +1,19 @@
+{
+  "priority": 5,
+  "request": { "method": "GET", "urlPathPattern": "/works/OL[0-9]+W\\.json" },
+  "response": {
+    "status": 200,
+    "headers": { "Content-Type": "application/json" },
+    "jsonBody": {
+      "key": "/works/{{regexExtract request.path 'OL[0-9]+W'}}",
+      "type": { "key": "/type/work" },
+      "title": "Book {{regexExtract request.path 'OL[0-9]+W'}}",
+      "authors": [{ "author": { "key": "/authors/OL1A" } }],
+      "subjects": ["Fiction", "Load testing"],
+      "description": "A book made up by the load tests.",
+      "covers": [6717853]
+    },
+    "delayDistribution": { "type": "uniform", "lower": 50, "upper": 250 },
+    "transformers": ["response-template"]
+  }
+}

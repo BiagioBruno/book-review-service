@@ -1,0 +1,103 @@
+{
+  "vhosts": [
+    { "name": "/" }
+  ],
+  "exchanges": [
+    {
+      "name": "book-review",
+      "vhost": "/",
+      "type": "direct",
+      "durable": true,
+      "auto_delete": false,
+      "internal": false,
+      "arguments": {}
+    }
+  ],
+  "queues": [
+    {
+      "name": "enrich-review",
+      "vhost": "/",
+      "durable": true,
+      "auto_delete": false,
+      "arguments": {
+        "x-queue-type": "quorum",
+        "x-delivery-limit": 20,
+        "x-dead-letter-exchange": "book-review",
+        "x-dead-letter-routing-key": "enrich-review.dead-letter"
+      }
+    },
+    {
+      "name": "enrich-review.retry.30s",
+      "vhost": "/",
+      "durable": true,
+      "auto_delete": false,
+      "arguments": {
+        "x-queue-type": "quorum",
+        "x-message-ttl": 30000,
+        "x-dead-letter-exchange": "book-review",
+        "x-dead-letter-routing-key": "enrich-review",
+        "x-dead-letter-strategy": "at-least-once",
+        "x-overflow": "reject-publish"
+      }
+    },
+    {
+      "name": "enrich-review.retry.2m",
+      "vhost": "/",
+      "durable": true,
+      "auto_delete": false,
+      "arguments": {
+        "x-queue-type": "quorum",
+        "x-message-ttl": 120000,
+        "x-dead-letter-exchange": "book-review",
+        "x-dead-letter-routing-key": "enrich-review",
+        "x-dead-letter-strategy": "at-least-once",
+        "x-overflow": "reject-publish"
+      }
+    },
+    {
+      "name": "enrich-review.retry.10m",
+      "vhost": "/",
+      "durable": true,
+      "auto_delete": false,
+      "arguments": {
+        "x-queue-type": "quorum",
+        "x-message-ttl": 600000,
+        "x-dead-letter-exchange": "book-review",
+        "x-dead-letter-routing-key": "enrich-review",
+        "x-dead-letter-strategy": "at-least-once",
+        "x-overflow": "reject-publish"
+      }
+    },
+    {
+      "name": "enrich-review.retry.1h",
+      "vhost": "/",
+      "durable": true,
+      "auto_delete": false,
+      "arguments": {
+        "x-queue-type": "quorum",
+        "x-message-ttl": 3600000,
+        "x-dead-letter-exchange": "book-review",
+        "x-dead-letter-routing-key": "enrich-review",
+        "x-dead-letter-strategy": "at-least-once",
+        "x-overflow": "reject-publish"
+      }
+    },
+    {
+      "name": "enrich-review.dlq",
+      "vhost": "/",
+      "durable": true,
+      "auto_delete": false,
+      "arguments": {
+        "x-queue-type": "quorum"
+      }
+    }
+  ],
+  "bindings": [
+    { "source": "book-review", "vhost": "/", "destination": "enrich-review", "destination_type": "queue", "routing_key": "enrich-review", "arguments": {} },
+    { "source": "book-review", "vhost": "/", "destination": "enrich-review.retry.30s", "destination_type": "queue", "routing_key": "enrich-review.retry.30s", "arguments": {} },
+    { "source": "book-review", "vhost": "/", "destination": "enrich-review.retry.2m", "destination_type": "queue", "routing_key": "enrich-review.retry.2m", "arguments": {} },
+    { "source": "book-review", "vhost": "/", "destination": "enrich-review.retry.10m", "destination_type": "queue", "routing_key": "enrich-review.retry.10m", "arguments": {} },
+    { "source": "book-review", "vhost": "/", "destination": "enrich-review.retry.1h", "destination_type": "queue", "routing_key": "enrich-review.retry.1h", "arguments": {} },
+    { "source": "book-review", "vhost": "/", "destination": "enrich-review.dlq", "destination_type": "queue", "routing_key": "enrich-review.dead-letter", "arguments": {} }
+  ]
+}

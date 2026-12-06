@@ -1,0 +1,5 @@
+.DS_Store
+
+# Raw load test data: large, and summed up in result.txt and the JMeter report.
+tests/load/results/*/results.jtl
+tests/load/results/*/jmeter.log

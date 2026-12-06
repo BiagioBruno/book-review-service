@@ -1,0 +1,60 @@
+# nginx in front of the API: it limits the requests of each client (by IP
+# address) and passes the rest to book-review-api. The ${...} values come from
+# .env and are filled in when the container starts.
+
+# All requests of a client.
+limit_req_zone $binary_remote_addr zone=client:10m rate=${CLIENT_REQUESTS_PER_SECOND}r/s;
+
+# Searches and new reviews may call Open Library, which the whole service may
+# call only once per second: one client must not use it all. An empty key is
+# not limited, so only these two requests count here.
+map "$request_method $uri" $open_library_client {
+    "GET /book/search" $binary_remote_addr;
+    "POST /review"     $binary_remote_addr;
+    default            "";
+}
+limit_req_zone $open_library_client zone=open_library:10m rate=${CLIENT_OPEN_LIBRARY_REQUESTS_PER_MINUTE}r/m;
+
+limit_req_status 429;
+server_tokens off;
+
+upstream api {
+    server book-review-api:8080;
+    keepalive 16;
+}
+
+server {
+    listen 8080;
+
+    limit_req zone=client burst=${CLIENT_BURST} nodelay;
+    limit_req zone=open_library burst=${CLIENT_OPEN_LIBRARY_BURST} nodelay;
+
+    # Larger than the API limit (64 KB), so the API answers with its own error.
+    client_max_body_size 1m;
+
+    location / {
+        proxy_pass http://api;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_connect_timeout 5s;
+        proxy_read_timeout 30s;
+    }
+
+    # Errors made by nginx itself, in the same format as the API's.
+    error_page 429 @too_many_requests;
+    error_page 502 504 =503 @api_unavailable;
+
+    location @too_many_requests {
+        default_type application/problem+json;
+        add_header Retry-After 1 always;
+        return 429 '{"type":"about:blank","title":"Too Many Requests","status":429,"detail":"Too many requests from this client. Try again later."}\n';
+    }
+
+    location @api_unavailable {
+        default_type application/problem+json;
+        add_header Retry-After 5 always;
+        return 503 '{"type":"about:blank","title":"Service Unavailable","status":503,"detail":"The service is temporarily unavailable. Try again later."}\n';
+    }
+}

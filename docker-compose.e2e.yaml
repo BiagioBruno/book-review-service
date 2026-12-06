@@ -1,0 +1,55 @@
+# Used by the end-to-end tests, on top of docker-compose.yaml, as a separate
+# project (book-review-e2e): WireMock replaces Open Library and Robot Framework
+# runs the tests. Nothing is published on the host, so the tests can run while
+# the normal stack is up.
+
+services:
+  robot:
+    build: ./tests/e2e
+    # Started only on demand: docker compose ... run --rm robot
+    profiles: [tests]
+    environment:
+      API_URL: http://book-review-api:8080
+      NGINX_URL: http://nginx:8080
+      WIREMOCK_URL: http://wiremock:8080
+      RABBITMQ_URL: http://rabbitmq:15672
+      RABBITMQ_USER: ${RABBITMQ_ADMIN_USER:?}
+      RABBITMQ_PASSWORD: ${RABBITMQ_ADMIN_PASSWORD:?}
+      RABBITMQ_CONTAINER: book-review-e2e-rabbitmq-1
+    volumes:
+      - ./tests/e2e:/e2e
+      # Lets the tests stop and start RabbitMQ. It gives control of Docker on
+      # this machine: acceptable for a local test container only.
+      - /var/run/docker.sock:/var/run/docker.sock
+
+  wiremock:
+    image: wiremock/wiremock:3.13.2
+    healthcheck:
+      test: ["CMD", "curl", "-fs", "http://localhost:8080/__admin/health"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  rabbitmq:
+    ports: !reset []
+
+  book-review-api:
+    environment:
+      OPENLIBRARY_BASE_URL: http://wiremock:8080
+      # WireMock has no rate limit, and a short open circuit keeps the tests fast.
+      OPENLIBRARY_REQUESTS_PER_SECOND: "50"
+      OPENLIBRARY_BREAKER_OPEN_TIME: 2s
+    depends_on:
+      wiremock:
+        condition: service_healthy
+
+  book-review-enricher:
+    environment:
+      OPENLIBRARY_BASE_URL: http://wiremock:8080
+      OPENLIBRARY_REQUESTS_PER_SECOND: "50"
+    depends_on:
+      wiremock:
+        condition: service_healthy
+
+  nginx:
+    ports: !reset []

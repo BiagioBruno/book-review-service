@@ -1,0 +1,10 @@
+{
+  "priority": 1,
+  "request": { "method": "GET", "urlPathPattern": "/works/OL9[0-9]{6}W\\.json" },
+  "response": {
+    "status": 404,
+    "headers": { "Content-Type": "application/json" },
+    "jsonBody": { "error": "notfound" },
+    "delayDistribution": { "type": "uniform", "lower": 50, "upper": 250 }
+  }
+}

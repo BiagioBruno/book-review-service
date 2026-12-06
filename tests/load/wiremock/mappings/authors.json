@@ -1,0 +1,9 @@
+{
+  "request": { "method": "GET", "urlPathPattern": "/authors/OL[0-9]+A\\.json" },
+  "response": {
+    "status": 200,
+    "headers": { "Content-Type": "application/json" },
+    "jsonBody": { "name": "Load Test Author", "birth_date": "1900" },
+    "delayDistribution": { "type": "uniform", "lower": 50, "upper": 250 }
+  }
+}

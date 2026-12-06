@@ -1,0 +1,700 @@
+openapi: 3.1.0
+
+info:
+  title: Book Review Service
+  version: 1.0.0
+  description: |
+    Search books on Open Library and write reviews about them.
+
+    Reviews are processed in two steps. 'POST /review' saves the review and
+    answers straight away with '202' and the review ID. The book data (title,
+    authors, cover and so on) is then fetched from Open Library in the
+    background. Clients poll 'GET /review/{id}':
+
+    - '202' means the review is still being processed: poll again later;
+    - '200' means it is ready, and the response contains the book data;
+    - '422' means processing failed because the book does not exist on
+      Open Library: retrying will not help;
+    - '404' means there is no review with that ID.
+
+    Errors follow the Problem Details format (RFC 9457). Every response from
+    the API carries an 'X-Request-ID' header; a client can send its own value
+    in the request, otherwise the service generates one.
+
+    Each client (IP address) can send 20 requests per second, and 30 searches
+    or new reviews a minute, with a burst of 10. Beyond that the answer is
+    '429' with 'Retry-After'.
+
+servers:
+  - url: http://localhost:8080
+    description: Local environment started with Docker Compose
+
+tags:
+  - name: Books
+  - name: Reviews
+  - name: Health
+
+paths:
+  /book/search:
+    get:
+      tags: [Books]
+      summary: Search books
+      description: |
+        Searches Open Library and returns the matching books, 20 per page.
+        Every 'id' in the results is an Open Library work ID that can be used
+        as it is to create a review.
+      operationId: searchBooks
+      parameters:
+        - name: q
+          in: query
+          required: true
+          description: Words to search for, in titles, authors and so on.
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 200
+          example: sherlock holmes
+        - name: page
+          in: query
+          required: false
+          description: Page of results to return. A page past the last one returns an empty list.
+          schema:
+            type: integer
+            minimum: 1
+            default: 1
+        - $ref: '#/components/parameters/RequestId'
+      responses:
+        '200':
+          description: The matching books.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SearchResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '502':
+          $ref: '#/components/responses/OpenLibraryError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+        '504':
+          $ref: '#/components/responses/OpenLibraryTimeout'
+
+  /review:
+    post:
+      tags: [Reviews]
+      summary: Submit a review
+      description: |
+        Validates the request, checks that the book exists, saves the review
+        and answers immediately. The book data is added in the background;
+        poll the URL in the 'Location' header to know when it is ready.
+      operationId: createReview
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReviewCreate'
+      responses:
+        '202':
+          description: The review has been saved and is being processed.
+          headers:
+            Location:
+              description: URL of the new review.
+              schema:
+                type: string
+              example: /review/0193a1b2-7c4e-7d2a-9f1e-3b5c8d9e0a12
+            X-Request-ID:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReviewAccepted'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '413':
+          $ref: '#/components/responses/TooLarge'
+        '422':
+          description: |
+            The request is valid JSON but its content is not: a field breaks
+            the validation rules, or the book does not exist on Open Library.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ValidationProblem'
+              examples:
+                invalidFields:
+                  summary: Invalid fields
+                  value:
+                    type: about:blank
+                    title: Unprocessable Entity
+                    status: 422
+                    detail: The request contains invalid fields.
+                    request_id: 0193a1c4-2b7d-7e10-8c3a-6f4e2d1b9a77
+                    errors:
+                      - field: score
+                        message: must be between 1 and 10
+                unknownBook:
+                  summary: Unknown book
+                  value:
+                    type: about:blank
+                    title: Unprocessable Entity
+                    status: 422
+                    detail: The request contains invalid fields.
+                    request_id: 0193a1c4-2b7d-7e10-8c3a-6f4e2d1b9a77
+                    errors:
+                      - field: id
+                        message: no Open Library work with this ID
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '502':
+          $ref: '#/components/responses/OpenLibraryError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+        '504':
+          $ref: '#/components/responses/OpenLibraryTimeout'
+
+  /review/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Review ID returned by 'POST /review'. An ID that is not a valid UUID gets '404', like any unknown ID.
+        schema:
+          type: string
+          format: uuid
+        example: 0193a1b2-7c4e-7d2a-9f1e-3b5c8d9e0a12
+      - $ref: '#/components/parameters/RequestId'
+
+    get:
+      tags: [Reviews]
+      summary: Get a review and its status
+      operationId: getReview
+      responses:
+        '200':
+          description: The review is ready and contains the book data.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Review'
+              example:
+                id: 0193a1b2-7c4e-7d2a-9f1e-3b5c8d9e0a12
+                status: completed
+                review: A great collection of short stories.
+                score: 9
+                book:
+                  id: OL262421W
+                  title: The Adventures of Sherlock Holmes
+                  authors:
+                    - name: Arthur Conan Doyle
+                      birth_date: '1859-05-22'
+                      death_date: '1930-07-07'
+                  subjects: [Classic Literature, Mystery]
+                  description: A collection of twelve stories featuring Sherlock Holmes.
+                  cover_url: https://covers.openlibrary.org/b/id/6717853-M.jpg
+                created_at: '2026-12-05T10:15:30Z'
+                updated_at: '2026-12-05T10:15:34Z'
+        '202':
+          description: The review is still being processed. Poll again later.
+          headers:
+            Retry-After:
+              description: Suggested number of seconds to wait before polling again.
+              schema:
+                type: integer
+            X-Request-ID:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Review'
+              example:
+                id: 0193a1b2-7c4e-7d2a-9f1e-3b5c8d9e0a12
+                status: processing
+                review: A great collection of short stories.
+                score: 9
+                book:
+                  id: OL262421W
+                created_at: '2026-12-05T10:15:30Z'
+                updated_at: '2026-12-05T10:15:30Z'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          description: |
+            Processing failed because the book does not exist on Open Library.
+            This is final: polling again will not change the answer.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/FailedReviewProblem'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+
+    put:
+      tags: [Reviews]
+      summary: Update a review
+      description: |
+        Replaces the text and the score of a review. Both are required. It
+        works in any state, also while the review is being processed; the
+        change is kept when processing finishes. The book of a review cannot
+        be changed.
+      operationId: updateReview
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReviewUpdate'
+      responses:
+        '200':
+          description: The updated review, in its current state.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Review'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '413':
+          $ref: '#/components/responses/TooLarge'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          description: A field breaks the validation rules, or the request tries to change the book.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ValidationProblem'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+
+    delete:
+      tags: [Reviews]
+      summary: Delete a review
+      description: Deletes the review. It works in any state.
+      operationId: deleteReview
+      responses:
+        '204':
+          description: The review has been deleted.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestId'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+
+  /healthz:
+    get:
+      tags: [Health]
+      summary: Health check
+      description: |
+        Reports whether the API can do its job. It needs the database; it can
+        work without RabbitMQ, in which case it reports itself as degraded but
+        still answers '200', since new reviews are kept and processed later.
+      operationId: health
+      responses:
+        '200':
+          description: The API is working, possibly in degraded mode.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+              example:
+                status: degraded
+                checks:
+                  database: ok
+                  rabbitmq: unavailable
+        '503':
+          description: The API cannot work, because the database is not reachable.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+              example:
+                status: unavailable
+                checks:
+                  database: unavailable
+                  rabbitmq: ok
+
+components:
+  parameters:
+    RequestId:
+      name: X-Request-ID
+      in: header
+      required: false
+      description: Optional ID used to trace the request in the logs. Generated by the service if missing.
+      schema:
+        type: string
+
+  headers:
+    RequestId:
+      description: ID of the request, the same one written in the logs.
+      schema:
+        type: string
+
+  responses:
+    BadRequest:
+      description: The request cannot be read (malformed JSON, wrong types, invalid query parameters).
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/RequestId'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ValidationProblem'
+    TooLarge:
+      description: The request body is larger than 64 KB.
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/RequestId'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    NotFound:
+      description: There is no review with this ID.
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/RequestId'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    InternalError:
+      description: |
+        Unexpected error in the service. The message is generic on purpose;
+        the details are in the logs under the same request ID.
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/RequestId'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          example:
+            type: about:blank
+            title: Internal Server Error
+            status: 500
+            detail: An unexpected error occurred.
+            request_id: 0193a1c4-2b7d-7e10-8c3a-6f4e2d1b9a77
+    OpenLibraryError:
+      description: Open Library returned an error.
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/RequestId'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    OpenLibraryTimeout:
+      description: Open Library did not answer in time.
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/RequestId'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    TooManyRequests:
+      description: The client sent too many requests. Try again after 'Retry-After' seconds.
+      headers:
+        Retry-After:
+          description: Number of seconds to wait.
+          schema:
+            type: integer
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          example:
+            type: about:blank
+            title: Too Many Requests
+            status: 429
+            detail: Too many requests from this client. Try again later.
+    Unavailable:
+      description: |
+        Temporarily unavailable: the API or the database cannot be reached, or
+        the service is not calling Open Library for a while (too many failures
+        in a row, too many calls in progress, or the rate limit reached). Try
+        again later.
+      headers:
+        Retry-After:
+          description: Suggested number of seconds to wait, when known.
+          schema:
+            type: integer
+        X-Request-ID:
+          $ref: '#/components/headers/RequestId'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+
+  schemas:
+    SearchResponse:
+      type: object
+      required: [count, page, has_next, results]
+      properties:
+        count:
+          type: integer
+          description: Total number of matches, across all pages.
+          example: 410629
+        page:
+          type: integer
+          example: 1
+        has_next:
+          type: boolean
+          description: Whether there is another page after this one.
+        results:
+          type: array
+          maxItems: 20
+          items:
+            $ref: '#/components/schemas/SearchResult'
+
+    SearchResult:
+      type: object
+      required: [id, title, authors]
+      properties:
+        id:
+          type: string
+          description: Open Library work ID, to use when creating a review.
+          example: OL262421W
+        title:
+          type: string
+          example: The Adventures of Sherlock Holmes
+        authors:
+          type: array
+          items:
+            type: string
+          example: [Arthur Conan Doyle]
+        cover_url:
+          type: [string, 'null']
+          example: https://covers.openlibrary.org/b/id/6717853-M.jpg
+        first_publish_year:
+          type: [integer, 'null']
+          example: 1892
+
+    ReviewCreate:
+      type: object
+      required: [id, review, score]
+      properties:
+        id:
+          type: string
+          description: |
+            Open Library work ID of the book, as returned by the search. Edition
+            IDs (ending in M) are not accepted.
+          pattern: '^OL[0-9]+W$'
+          example: OL262421W
+        review:
+          type: string
+          description: Review text, 1 to 5000 characters once surrounding whitespace is removed.
+          minLength: 1
+          maxLength: 5000
+          example: A great collection of short stories.
+        score:
+          type: integer
+          minimum: 1
+          maximum: 10
+          example: 9
+
+    ReviewUpdate:
+      type: object
+      required: [review, score]
+      properties:
+        review:
+          type: string
+          minLength: 1
+          maxLength: 5000
+        score:
+          type: integer
+          minimum: 1
+          maximum: 10
+
+    ReviewAccepted:
+      type: object
+      required: [id, status]
+      properties:
+        id:
+          type: string
+          format: uuid
+          example: 0193a1b2-7c4e-7d2a-9f1e-3b5c8d9e0a12
+        status:
+          type: string
+          const: processing
+
+    Review:
+      type: object
+      required: [id, status, review, score, book, created_at, updated_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum: [processing, completed, failed]
+        review:
+          type: string
+        score:
+          type: integer
+          minimum: 1
+          maximum: 10
+        book:
+          $ref: '#/components/schemas/Book'
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    Book:
+      type: object
+      description: |
+        Book data from Open Library. While the review is being processed only
+        'id' is present; the other fields are added once processing is
+        complete. Open Library data is maintained by volunteers, so some
+        fields may be missing.
+      required: [id]
+      properties:
+        id:
+          type: string
+          example: OL262421W
+        title:
+          type: string
+        authors:
+          type: array
+          items:
+            $ref: '#/components/schemas/Author'
+        subjects:
+          type: array
+          maxItems: 10
+          items:
+            type: string
+        description:
+          type: [string, 'null']
+        cover_url:
+          type: [string, 'null']
+
+    Author:
+      type: object
+      required: [name]
+      properties:
+        name:
+          type: string
+          example: Arthur Conan Doyle
+        birth_date:
+          type: [string, 'null']
+          description: As written in Open Library, which does not use a single date format.
+          example: '1859-05-22'
+        death_date:
+          type: [string, 'null']
+          example: '1930-07-07'
+
+    Problem:
+      type: object
+      description: Error in the Problem Details format (RFC 9457).
+      required: [type, title, status]
+      properties:
+        type:
+          type: string
+          example: about:blank
+        title:
+          type: string
+        status:
+          type: integer
+        detail:
+          type: string
+        request_id:
+          type: string
+          description: Same value as the 'X-Request-ID' header, to find the request in the logs.
+
+    ValidationProblem:
+      allOf:
+        - $ref: '#/components/schemas/Problem'
+        - type: object
+          properties:
+            errors:
+              type: array
+              description: One entry for each invalid field.
+              items:
+                type: object
+                required: [field, message]
+                properties:
+                  field:
+                    type: string
+                  message:
+                    type: string
+
+    FailedReviewProblem:
+      allOf:
+        - $ref: '#/components/schemas/Problem'
+        - type: object
+          required: [id, reason]
+          properties:
+            id:
+              type: string
+              format: uuid
+              description: ID of the review.
+            reason:
+              type: string
+              example: book no longer available on Open Library
+      example:
+        type: about:blank
+        title: Unprocessable Entity
+        status: 422
+        detail: The review could not be completed.
+        request_id: 0193a1c4-2b7d-7e10-8c3a-6f4e2d1b9a77
+        id: 0193a1b2-7c4e-7d2a-9f1e-3b5c8d9e0a12
+        reason: book no longer available on Open Library
+
+    Health:
+      type: object
+      required: [status, checks]
+      properties:
+        status:
+          type: string
+          enum: [ok, degraded, unavailable]
+        checks:
+          type: object
+          properties:
+            database:
+              type: string
+              enum: [ok, unavailable]
+            rabbitmq:
+              type: string
+              enum: [ok, unavailable]

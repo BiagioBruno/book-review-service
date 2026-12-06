@@ -1,0 +1,69 @@
+# Used by the load tests, on top of docker-compose.yaml, as a separate project
+# (book-review-load): WireMock replaces Open Library, JMeter sends the load, and
+# a small observer records CPU and memory and, in one scenario, stops RabbitMQ.
+# Nothing is published on the host.
+
+services:
+  jmeter:
+    build: ./tests/load
+    # Started only on demand: docker compose ... run --rm jmeter
+    profiles: [load]
+    environment:
+      JVM_ARGS: -Xms256m -Xmx768m
+    volumes:
+      - ./tests/load:/load
+
+  observer:
+    image: docker:29-cli
+    profiles: [load]
+    entrypoint: ["sh", "/load/observe.sh"]
+    environment:
+      PROJECT: book-review-load
+      RESULTS: /load/results/${LOAD_SCENARIO:-manual}
+      RABBITMQ_OUTAGE_AT: ${RABBITMQ_OUTAGE_AT:-0}
+      RABBITMQ_OUTAGE_SECONDS: ${RABBITMQ_OUTAGE_SECONDS:-60}
+    volumes:
+      - ./tests/load:/load
+      # Reads the container stats and stops RabbitMQ. It gives control of
+      # Docker on this machine: acceptable for a local test container only.
+      - /var/run/docker.sock:/var/run/docker.sock
+
+  wiremock:
+    image: wiremock/wiremock:3.13.2
+    # No request journal: it would keep every request in memory during long runs.
+    command: ["--no-request-journal", "--async-response-enabled=true", "--container-threads=100", "--disable-banner"]
+    volumes:
+      - ./tests/load/wiremock:/home/wiremock:ro
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+    healthcheck:
+      test: ["CMD", "curl", "-fs", "http://localhost:8080/__admin/health"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  rabbitmq:
+    ports: !reset []
+
+  book-review-api:
+    environment:
+      OPENLIBRARY_BASE_URL: http://wiremock:8080
+      # WireMock has no rate limit: the load tests measure this service, not
+      # Open Library's usage rules.
+      OPENLIBRARY_REQUESTS_PER_SECOND: "1000"
+    depends_on:
+      wiremock:
+        condition: service_healthy
+
+  book-review-enricher:
+    environment:
+      OPENLIBRARY_BASE_URL: http://wiremock:8080
+      OPENLIBRARY_REQUESTS_PER_SECOND: "1000"
+    depends_on:
+      wiremock:
+        condition: service_healthy
+
+  nginx:
+    ports: !reset []

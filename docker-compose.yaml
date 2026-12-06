@@ -1,0 +1,172 @@
+name: book-review
+
+services:
+  mariadb:
+    image: mariadb:13.1.2
+    environment:
+      MARIADB_ROOT_PASSWORD: ${MARIADB_ROOT_PASSWORD:?}
+      MARIADB_DATABASE: ${MARIADB_DATABASE:?}
+      MARIADB_USER: ${DB_USER:?}
+      MARIADB_PASSWORD: ${DB_PASSWORD:?}
+    volumes:
+      - mariadb-data:/var/lib/mysql
+      - ./book-review-api/db/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+    deploy:
+      resources:
+        limits:
+          memory: ${MARIADB_MEMORY_LIMIT:?}
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 30s
+
+  rabbitmq:
+    image: rabbitmq:4.4.1-management
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_ADMIN_USER:?}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_ADMIN_PASSWORD:?}
+      RABBITMQ_MEMORY_LIMIT: ${RABBITMQ_MEMORY_LIMIT:?}
+      RABBITMQ_API_USER: ${RABBITMQ_API_USER:?}
+      RABBITMQ_API_PASSWORD: ${RABBITMQ_API_PASSWORD:?}
+      RABBITMQ_ENRICHER_USER: ${RABBITMQ_ENRICHER_USER:?}
+      RABBITMQ_ENRICHER_PASSWORD: ${RABBITMQ_ENRICHER_PASSWORD:?}
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
+      - ./rabbitmq/queues.json:/etc/rabbitmq/queues.json:ro
+      - ./rabbitmq/rabbitmq.conf:/etc/rabbitmq/conf.d/book-review.conf:ro
+    # After startup: one user for each service, with only the permissions it
+    # needs (configure, write, read), then the queues. Loading the queues at
+    # boot would stop RabbitMQ from creating the administrator above.
+    # Passwords go through stdin, so they never appear in a command line.
+    post_start:
+      - command:
+          - sh
+          - -c
+          - |
+            until rabbitmqctl -q await_startup 2>/dev/null; do sleep 1; done
+            add_user() {
+              printf %s "$$2" | rabbitmqctl -q add_user "$$1" 2>/dev/null ||
+                printf %s "$$2" | rabbitmqctl -q change_password "$$1"
+              rabbitmqctl -q set_permissions -p / "$$1" "$$3" "$$4" "$$5"
+            }
+            add_user "$$RABBITMQ_API_USER" "$$RABBITMQ_API_PASSWORD" '^$$' '^book-review$$' '^$$'
+            add_user "$$RABBITMQ_ENRICHER_USER" "$$RABBITMQ_ENRICHER_PASSWORD" '^$$' '^book-review$$' '^enrich-review.*'
+            rabbitmqctl -q import_definitions /etc/rabbitmq/queues.json
+        user: rabbitmq
+    ports:
+      - "127.0.0.1:15672:15672"
+    deploy:
+      resources:
+        limits:
+          memory: ${RABBITMQ_MEMORY_LIMIT:?}
+    healthcheck:
+      # Healthy only once the queues exist, so no service can publish before.
+      test: ["CMD-SHELL", "rabbitmqctl -q list_bindings routing_key | grep -qx enrich-review.dead-letter"]
+      interval: 5s
+      timeout: 10s
+      retries: 20
+      start_period: 30s
+
+  book-review-api:
+    build: ./book-review-api
+    environment:
+      DB_HOST: mariadb
+      DB_NAME: ${MARIADB_DATABASE:?}
+      DB_USER: ${DB_USER:?}
+      DB_PASSWORD: ${DB_PASSWORD:?}
+      DB_MAX_OPEN_CONNS: ${API_DB_MAX_OPEN_CONNS:?}
+      OPENLIBRARY_USER_AGENT: ${OPENLIBRARY_USER_AGENT:?}
+      OPENLIBRARY_TIMEOUT: ${API_OPENLIBRARY_TIMEOUT:?}
+      OPENLIBRARY_REQUESTS_PER_SECOND: ${API_OPENLIBRARY_REQUESTS_PER_SECOND:?}
+      OPENLIBRARY_MAX_CONCURRENT_CALLS: ${API_OPENLIBRARY_MAX_CONCURRENT_CALLS:?}
+      OPENLIBRARY_BREAKER_FAILURES: ${API_OPENLIBRARY_BREAKER_FAILURES:?}
+      OPENLIBRARY_BREAKER_OPEN_TIME: ${API_OPENLIBRARY_BREAKER_OPEN_TIME:?}
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_USER: ${RABBITMQ_API_USER:?}
+      RABBITMQ_PASSWORD: ${RABBITMQ_API_PASSWORD:?}
+      RELAY_INTERVAL: ${API_RELAY_INTERVAL:?}
+      RELAY_BATCH_SIZE: ${API_RELAY_BATCH_SIZE:?}
+      GOMEMLIMIT: ${API_GOMEMLIMIT:?}
+    # No published port: clients go through nginx.
+    deploy:
+      resources:
+        limits:
+          cpus: ${API_CPU_LIMIT:?}
+          memory: ${API_MEMORY_LIMIT:?}
+    depends_on:
+      mariadb:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8080/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  book-review-enricher:
+    build: ./book-review-enricher
+    environment:
+      DB_HOST: mariadb
+      DB_NAME: ${MARIADB_DATABASE:?}
+      DB_USER: ${DB_USER:?}
+      DB_PASSWORD: ${DB_PASSWORD:?}
+      DB_MAX_OPEN_CONNS: ${ENRICHER_DB_MAX_OPEN_CONNS:?}
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_USER: ${RABBITMQ_ENRICHER_USER:?}
+      RABBITMQ_PASSWORD: ${RABBITMQ_ENRICHER_PASSWORD:?}
+      CONCURRENCY: ${ENRICHER_CONCURRENCY:?}
+      BOOK_CACHE_TTL: ${ENRICHER_BOOK_CACHE_TTL:?}
+      OPENLIBRARY_USER_AGENT: ${OPENLIBRARY_USER_AGENT:?}
+      OPENLIBRARY_TIMEOUT: ${ENRICHER_OPENLIBRARY_TIMEOUT:?}
+      OPENLIBRARY_REQUESTS_PER_SECOND: ${ENRICHER_OPENLIBRARY_REQUESTS_PER_SECOND:?}
+      OPENLIBRARY_BREAKER_FAILURES: ${ENRICHER_OPENLIBRARY_BREAKER_FAILURES:?}
+      OPENLIBRARY_BREAKER_OPEN_TIME: ${ENRICHER_OPENLIBRARY_BREAKER_OPEN_TIME:?}
+      GOMEMLIMIT: ${ENRICHER_GOMEMLIMIT:?}
+    # No published port: the health check on 8081 is for Docker only.
+    deploy:
+      resources:
+        limits:
+          cpus: ${ENRICHER_CPU_LIMIT:?}
+          memory: ${ENRICHER_MEMORY_LIMIT:?}
+    depends_on:
+      mariadb:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8081/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  nginx:
+    image: nginxinc/nginx-unprivileged:1.30.6-alpine
+    environment:
+      CLIENT_REQUESTS_PER_SECOND: ${CLIENT_REQUESTS_PER_SECOND:?}
+      CLIENT_BURST: ${CLIENT_BURST:?}
+      CLIENT_OPEN_LIBRARY_REQUESTS_PER_MINUTE: ${CLIENT_OPEN_LIBRARY_REQUESTS_PER_MINUTE:?}
+      CLIENT_OPEN_LIBRARY_BURST: ${CLIENT_OPEN_LIBRARY_BURST:?}
+    volumes:
+      - ./nginx/default.conf.template:/etc/nginx/templates/default.conf.template:ro
+    ports:
+      - "127.0.0.1:8080:8080"
+    deploy:
+      resources:
+        limits:
+          memory: ${NGINX_MEMORY_LIMIT:?}
+    depends_on:
+      book-review-api:
+        condition: service_healthy
+    healthcheck:
+      # 127.0.0.1: nginx listens on IPv4 only, and localhost may mean IPv6 here.
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  mariadb-data:
+  rabbitmq-data:

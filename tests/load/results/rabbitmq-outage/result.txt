@@ -1,0 +1,39 @@
+Load test: rabbitmq-outage
+Result: PASSED
+
+30 users for 6 minutes, from 16:45 to 16:51 UTC.
+19019 requests, 52 per second.
+
+Checks:
+  ok      every request got the expected answer (0 unexpected)
+  ok      reviews were completed (7536)
+  ok      no review left in processing and no message left in the outbox (0, 0)
+  ok      no message in the dead-letter queue (0)
+  ok      no container restarted or killed for lack of memory
+
+Answer times in milliseconds, for each kind of request:
+                                count  errors     mean      95%      99%      max
+  DELETE /review/{id}             395       0        2        4        6       43
+  PUT /review/{id}                791       0        3        6        9       39
+  POST /review                   7931       0       45      221      250      365
+  GET /review/{id}               7920       0        1        3        4       44
+  GET /book/search               1587       0      255      392      402      427
+  POST /review unknown book       395       0      152      243      253      257
+  all requests                  19019       0       44      246      370      427
+
+Answers 503 because ten calls to Open Library were already in progress: 0.
+They are expected under load and are not counted as unexpected.
+
+Reviews when all the work was done (0 seconds after the end of the load):
+  completed 7536, failed 0, still processing 0
+  messages left in the outbox 0, messages in the dead-letter queue 0
+
+Memory and average CPU of each container (one CPU = 100%):
+                          first 5 min   last 5 min   highest       CPU
+  nginx                        11 MiB       11 MiB    12 MiB      0.4%
+  book-review-api              13 MiB       13 MiB    14 MiB      7.7%
+  book-review-enricher         12 MiB       12 MiB    15 MiB      3.6%
+  rabbitmq                    212 MiB      212 MiB   322 MiB     15.5%
+  wiremock                    189 MiB      191 MiB   196 MiB      6.8%
+  mariadb                     160 MiB      161 MiB   170 MiB      7.9%
+  jmeter                      245 MiB      251 MiB   311 MiB     11.9%

@@ -1,0 +1,39 @@
+Load test: one-hour
+Result: PASSED
+
+30 users for 60 minutes, from 16:51 to 17:51 UTC.
+202105 requests, 56 per second.
+
+Checks:
+  ok      every request got the expected answer (0 unexpected)
+  ok      reviews were completed (80006)
+  ok      no review left in processing and no message left in the outbox (0, 0)
+  ok      no message in the dead-letter queue (0)
+  ok      no container restarted or killed for lack of memory
+
+Answer times in milliseconds, for each kind of request:
+                                count  errors     mean      95%      99%      max
+  DELETE /review/{id}            4209       0        2        4        5       52
+  PUT /review/{id}               8420       0        3        6        7       46
+  POST /review                  84216       0        9       12       34      303
+  GET /review/{id}              84207       0        1        2        3       69
+  GET /book/search              16844       0      253      389      401      449
+  POST /review unknown book      4209       0      154      245      253      259
+  all requests                 202105       0       29      230      369      449
+
+Answers 503 because ten calls to Open Library were already in progress: 2.
+They are expected under load and are not counted as unexpected.
+
+Reviews when all the work was done (0 seconds after the end of the load):
+  completed 80006, failed 0, still processing 0
+  messages left in the outbox 0, messages in the dead-letter queue 0
+
+Memory and average CPU of each container (one CPU = 100%):
+                          first 5 min   last 5 min   highest       CPU
+  nginx                         8 MiB        8 MiB    16 MiB      0.5%
+  book-review-api              15 MiB       16 MiB    18 MiB      8.9%
+  book-review-enricher          9 MiB       11 MiB    14 MiB      3.7%
+  rabbitmq                    215 MiB      234 MiB   322 MiB     16.8%
+  mariadb                     152 MiB      168 MiB   170 MiB      9.0%
+  wiremock                    202 MiB      221 MiB   224 MiB      3.0%
+  jmeter                      253 MiB      322 MiB   363 MiB      4.3%

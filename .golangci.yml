@@ -1,0 +1,41 @@
+version: "2"
+
+run:
+  build-tags:
+    - integration
+
+linters:
+  enable:
+    - bodyclose
+    - errorlint
+    - gosec
+    - misspell
+    - noctx
+    - rowserrcheck
+    - sqlclosecheck
+    - unconvert
+  settings:
+    gosec:
+      excludes:
+        - G104 # unchecked errors: already covered by errcheck
+    errcheck:
+      # Errors from closing or rolling back after the work is done are not actionable.
+      exclude-functions:
+        - (*database/sql.DB).Close
+        - (*database/sql.Tx).Rollback
+        - (*database/sql.Rows).Close
+        - (*github.com/rabbitmq/amqp091-go.Connection).Close
+        - (*github.com/rabbitmq/amqp091-go.Channel).Close
+        - (io.ReadCloser).Close
+  exclusions:
+    rules:
+      # Tests may ignore errors of calls that only set up a scenario.
+      - path: _test\.go
+        linters:
+          - errcheck
+          - gosec
+
+formatters:
+  enable:
+    - gofmt
+    - goimports

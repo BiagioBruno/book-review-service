@@ -1,0 +1,4 @@
+# The image needs only these; tests and resources are mounted at run time.
+*
+!Dockerfile
+!requirements.txt
