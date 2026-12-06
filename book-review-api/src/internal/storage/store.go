@@ -119,7 +119,6 @@ func (s *Store) CreateReview(ctx context.Context, r review.Review) error {
 func (s *Store) GetReview(ctx context.Context, id uuid.UUID) (review.Review, error) {
 	var (
 		r                                        review.Review
-		rawID                                    string
 		failureReason, title, description, cover sql.NullString
 		authors, subjects                        sql.NullString
 	)
@@ -130,7 +129,7 @@ func (s *Store) GetReview(ctx context.Context, id uuid.UUID) (review.Review, err
 		FROM book_reviews r
 		JOIN cached_books b ON b.openlibrary_work_id = r.openlibrary_work_id
 		WHERE r.id = ?`, id.String()).Scan(
-		&rawID, &r.BookID, &r.Text, &r.Score, &r.Status, &failureReason,
+		&r.ID, &r.BookID, &r.Text, &r.Score, &r.Status, &failureReason,
 		&r.CreatedAt, &r.UpdatedAt,
 		&title, &authors, &subjects, &description, &cover)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -140,18 +139,13 @@ func (s *Store) GetReview(ctx context.Context, id uuid.UUID) (review.Review, err
 		return review.Review{}, wrap(err)
 	}
 
-	if r.ID, err = uuid.Parse(rawID); err != nil {
-		return review.Review{}, fmt.Errorf("stored review ID %q: %w", rawID, err)
-	}
 	r.FailureReason = failureReason.String
 	r.Book = review.Book{Title: title.String, Description: description.String, CoverURL: cover.String}
-	if r.Book.Authors, err = decodeAuthors(authors); err != nil {
-		return review.Review{}, err
+	if err := decodeJSON(authors, &r.Book.Authors); err != nil {
+		return review.Review{}, fmt.Errorf("stored authors of %s: %w", r.BookID, err)
 	}
-	if subjects.Valid {
-		if err := json.Unmarshal([]byte(subjects.String), &r.Book.Subjects); err != nil {
-			return review.Review{}, fmt.Errorf("stored subjects of %s: %w", r.BookID, err)
-		}
+	if err := decodeJSON(subjects, &r.Book.Subjects); err != nil {
+		return review.Review{}, fmt.Errorf("stored subjects of %s: %w", r.BookID, err)
 	}
 	return r, nil
 }
@@ -183,23 +177,12 @@ func affectedOne(result sql.Result, err error) error {
 	return nil
 }
 
-func decodeAuthors(raw sql.NullString) ([]review.Author, error) {
+// decodeJSON reads a JSON column; NULL, for a book not fetched yet, leaves dst empty.
+func decodeJSON(raw sql.NullString, dst any) error {
 	if !raw.Valid {
-		return nil, nil
+		return nil
 	}
-	var stored []struct {
-		Name      string `json:"name"`
-		BirthDate string `json:"birth_date"`
-		DeathDate string `json:"death_date"`
-	}
-	if err := json.Unmarshal([]byte(raw.String), &stored); err != nil {
-		return nil, fmt.Errorf("stored authors: %w", err)
-	}
-	authors := make([]review.Author, len(stored))
-	for i, a := range stored {
-		authors[i] = review.Author{Name: a.Name, BirthDate: a.BirthDate, DeathDate: a.DeathDate}
-	}
-	return authors, nil
+	return json.Unmarshal([]byte(raw.String), dst)
 }
 
 // wrap marks connection problems with ErrUnavailable, so they can be told apart from bugs.

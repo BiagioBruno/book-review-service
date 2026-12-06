@@ -107,7 +107,7 @@ func TestTemporaryErrorGoesToTheRightWaitQueue(t *testing.T) {
 	}{
 		{nil, "enrich-review.retry.30s", 2}, // first attempt: the relay sets no header
 		{amqp.Table{"x-attempt": int32(2)}, "enrich-review.retry.2m", 3},
-		{amqp.Table{"x-attempt": int64(3)}, "enrich-review.retry.10m", 4},
+		{amqp.Table{"x-attempt": int32(3)}, "enrich-review.retry.10m", 4},
 		{amqp.Table{"x-attempt": int32(4)}, "enrich-review.retry.1h", 5},
 		{amqp.Table{"x-attempt": int32(57)}, "enrich-review.retry.1h", 58}, // no limit
 		{amqp.Table{"x-attempt": "junk"}, "enrich-review.retry.30s", 2},
@@ -200,16 +200,5 @@ func TestPanicGoesToTheDeadLetterQueue(t *testing.T) {
 	}
 	if !strings.Contains(f.logs.String(), "stack=") {
 		t.Error("the stack trace must be logged")
-	}
-}
-
-func TestLongWaitIsLogged(t *testing.T) {
-	f := newFixture()
-	f.enricher.err = errors.New("open library down")
-	d, _ := delivery(validBody, amqp.Table{"x-attempt": int32(30)})
-	d.Timestamp = time.Now().Add(-25 * time.Hour)
-	f.handler.handle(context.Background(), d)
-	if !strings.Contains(f.logs.String(), "waiting for more than a day") {
-		t.Errorf("logs %q", f.logs.String())
 	}
 }

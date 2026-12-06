@@ -1,39 +1,39 @@
 Load test: ramp-up
 Result: PASSED
 
-100 users for 7 minutes, from 16:37 to 16:44 UTC.
-50797 requests, 121 per second.
+100 users for 7 minutes, from 19:34 to 19:41 UTC.
+50703 requests, 120 per second.
 
 Checks:
   ok      every request got the expected answer (0 unexpected)
-  ok      reviews were completed (20133)
+  ok      reviews were completed (20094)
   ok      no review left in processing and no message left in the outbox (0, 0)
   ok      no message in the dead-letter queue (0)
   ok      no container restarted or killed for lack of memory
 
 Answer times in milliseconds, for each kind of request:
                                 count  errors     mean      95%      99%      max
-  DELETE /review/{id}            1056       0        2        3       12      188
-  PUT /review/{id}               2109       0        2        4        8      121
-  POST /review                  21189       0       22       89      220      392
-  GET /review/{id}              21147       0        1        2        3      259
-  GET /book/search               4239       0      253      389      401      429
-  POST /review unknown book      1057       0      152      244      250      253
-  all requests                  50797       0       34      232      371      429
+  DELETE /review/{id}            1054       0        1        3        4       32
+  PUT /review/{id}               2107       0        2        4        7       43
+  POST /review                  21149       0       22       87      220      340
+  GET /review/{id}              21108       0        1        2        3       43
+  GET /book/search               4231       0      252      388      401      458
+  POST /review unknown book      1054       0      150      242      252      279
+  all requests                  50703       0       34      233      366      458
 
-Answers 503 because ten calls to Open Library were already in progress: 2.
+Answers 503 because ten calls to Open Library were already in progress: 1.
 They are expected under load and are not counted as unexpected.
 
 Reviews when all the work was done (0 seconds after the end of the load):
-  completed 20133, failed 0, still processing 0
+  completed 20094, failed 0, still processing 0
   messages left in the outbox 0, messages in the dead-letter queue 0
 
 Memory and average CPU of each container (one CPU = 100%):
                           first 5 min   last 5 min   highest       CPU
-  nginx                         8 MiB        8 MiB    10 MiB      0.4%
-  book-review-api              15 MiB       16 MiB    18 MiB     12.8%
-  book-review-enricher         12 MiB       12 MiB    13 MiB      5.7%
-  rabbitmq                    205 MiB      214 MiB   332 MiB     19.2%
-  mariadb                     165 MiB      166 MiB   174 MiB     13.0%
-  wiremock                    200 MiB      202 MiB   228 MiB      7.6%
-  jmeter                      273 MiB      298 MiB   328 MiB     13.4%
+  nginx                         8 MiB        8 MiB     9 MiB      0.3%
+  book-review-api              15 MiB       16 MiB    22 MiB     12.7%
+  book-review-enricher         12 MiB       13 MiB    20 MiB      5.9%
+  mariadb                     153 MiB      155 MiB   160 MiB     13.3%
+  rabbitmq                    204 MiB      210 MiB   221 MiB     16.4%
+  wiremock                    189 MiB      196 MiB   204 MiB      6.2%
+  jmeter                      282 MiB      312 MiB   339 MiB     12.6%

@@ -6,7 +6,7 @@ test works and how to run it is in docs/testing.md.
 
 In short:
 
-- unit tests: 67 passed out of 67;
+- unit tests: 65 passed out of 65;
 - integration tests: 21 passed out of 21;
 - end-to-end tests: 22 passed out of 22, both with run.sh and with run.ps1
   (PowerShell 7 on Linux);
@@ -18,7 +18,7 @@ In short:
     ./run.sh test
     ./run.sh test-integration
 
-All 67 unit tests and 21 integration tests passed, with the race detector on.
+All 65 unit tests and 21 integration tests passed, with the race detector on.
 They take a few seconds and need only Docker, so the quickest way to see their
 result is to run them. 'go test -v' lists each test, if more detail is wanted.
 
@@ -56,82 +56,82 @@ a good day: every request that calls it takes at least that long.
 
 ### Ramp-up: from 0 to 100 users
 
-50,797 requests in 7 minutes. This is how the system answered as the users
+50,703 requests in 7 minutes. This is how the system answered as the users
 grew, minute by minute:
 
     minute   users   requests/s   mean (ms)   95% (ms)   99% (ms)
-    1           21           18          85        254        370
-    2           41           55          63        247        368
-    3           61           93          42        249        353
-    4           81          133          31        238        374
-    5          100          172          29        232        369
-    6          100          189          29        230        365
-    7          100          188          28        233        372
+    1           21           18          85        251        387
+    2           41           54          65        256        366
+    3           61           93          42        248        366
+    4           81          132          31        237        362
+    5          100          171          28        230        368
+    6          100          190          28        232        361
+    7          100          188          28        233        369
 
 The requests per second grew with the users, while the answer times did not
 grow at all: the limit was the number of users, not the service. At 100
-users the API used about 17% of a CPU, and at most 18 MiB of memory, out of a
+users the API used about 18% of a CPU, and at most 22 MiB of memory, out of a
 limit of one CPU and 256 MiB.
 
 The answer times even went down, because of the cache. In the first minute
 most books were new, and a new review had to check its book on Open Library:
 it took 143 milliseconds on average. By the end almost every book was already
-stored, and a new review took 8 to 10 milliseconds.
+stored, and a new review took 8 to 9 milliseconds.
 
 By kind of request, over the whole run:
 
 - reading, updating and deleting a review took 1 to 2 milliseconds on
-  average, and 12 at most for 99% of them;
+  average, and 7 at most for 99% of them;
 - a new review took 22 milliseconds on average, with the slow ones being the
   first reviews of a book;
-- a search took 253 milliseconds on average: searches are never stored, so
+- a search took 252 milliseconds on average: searches are never stored, so
   each one waits for WireMock;
-- a review of a book that does not exist took 152 milliseconds, the time for
+- a review of a book that does not exist took 150 milliseconds, the time for
   WireMock to answer that it does not know the book.
 
-The bulkhead answered '503' only twice, out of 50,797 requests, when ten calls
+The bulkhead answered '503' only once, out of 50,703 requests, when ten calls
 to Open Library happened to be in progress at the same moment.
 
 ### RabbitMQ outage
 
-30 users for 6 minutes, 19,019 requests. RabbitMQ was stopped from minute 2
+30 users for 6 minutes, 19,001 requests. RabbitMQ was stopped from minute 2
 to minute 3. These are the answer times every 30 seconds:
 
     from      requests/s   mean (ms)   errors
     0:00              27          91        0
-    0:30              52          74        0
-    1:00              54          61        0
-    1:30              54          50        0
-    2:00              56          44        0    RabbitMQ stopped
+    0:30              53          71        0
+    1:00              53          62        0
+    1:30              54          52        0
+    2:00              54          48        0    RabbitMQ stopped
     2:30              55          46        0    RabbitMQ stopped
     3:00              56          38        0
-    3:30              56          36        0
-    4:00              56          29        0
+    3:30              56          34        0
+    4:00              56          30        0
     4:30              56          30        0
-    5:00              57          29        0
-    5:30              56          29        0
+    5:00              56          30        0
+    5:30              56          28        0
 
 While RabbitMQ was stopped, nothing changed for the clients: no error, the
 same answer times, the same number of requests. New reviews were saved with
 their task in the outbox table, and the API sent the tasks once RabbitMQ was
-back. In the end all 7,536 reviews were completed, and the outbox was empty.
+back. In the end all 7,529 reviews were completed, and the outbox was empty.
 The answer times go down over the run for the same reason as in the ramp-up:
 more and more books are already stored.
 
 ### One hour at a steady load
 
-30 users for one hour, 202,105 requests, about 56 per second, and 80,006
+30 users for one hour, 201,836 requests, about 56 per second, and 79,901
 reviews completed. The point of this scenario is to see whether something
 drifts over time: answer times that slowly grow, or memory that is never
 given back. These are the averages of every ten minutes:
 
     from      requests/s   mean (ms)   99% (ms)   API (MiB)   enricher (MiB)   MariaDB (MiB)   RabbitMQ (MiB)
-    0 min             53          37        367          15               10             153              217
-    10 min            57          27        369          16               11             156              226
-    20 min            57          27        366          15               11             158              226
-    30 min            57          27        369          16               11             161              227
-    40 min            57          27        369          16               11             165              230
-    50 min            57          27        368          16               11             168              235
+    0 min             53          37        366          13               14             152              215
+    10 min            57          27        368          13               15             155              231
+    20 min            57          27        368          13               15             158              222
+    30 min            57          27        369          13               15             160              230
+    40 min            57          27        370          13               15             162              236
+    50 min            57          27        369          13               15             164              231
 
 After the first ten minutes, when most books are still new, nothing moved:
 the same requests per second and the same answer times, to the millisecond.
@@ -139,15 +139,15 @@ The two Go services kept the same memory from the start to the end, so
 nothing is kept in memory request after request.
 
 MariaDB and RabbitMQ grew a little, and both for a good reason. MariaDB keeps
-the most used data in memory, and the tables grew by 80,000 reviews in the
-hour. RabbitMQ grew by about 18 MiB; in an earlier run I looked at this in
+the most used data in memory, and the tables grew by about 80,000 reviews in the
+hour. RabbitMQ grew by about 16 MiB; in an earlier run I looked at this in
 detail, and the memory of the RabbitMQ process itself stays flat: what grows
 is the cache of the files it writes to disk, which the operating system frees
 when it needs the memory. Both are far from their limit of 1 GiB.
 
 A new review took 9 milliseconds on average, and 5 after the first ten
 minutes, since almost every book was already stored. The bulkhead answered
-'503' twice in the whole hour, both in the first ten minutes.
+'503' once in the whole hour, in the first ten minutes.
 
 ### What the numbers do not say
 

@@ -15,14 +15,10 @@ import (
 
 const (
 	exchange       = "book-review"
+	routingKey     = "enrich-review"
 	publishTimeout = 5 * time.Second
 	connectTimeout = 3 * time.Second
 )
-
-// routingKeys says where each message type goes. A type missing here is a bug.
-var routingKeys = map[string]string{
-	"EnrichReview": "enrich-review",
-}
 
 var (
 	ErrNotConfirmed = errors.New("rabbitmq did not confirm the message")
@@ -46,11 +42,6 @@ func NewPublisher(url string) *Publisher {
 
 // Publish returns only once RabbitMQ has confirmed that a queue holds the message.
 func (p *Publisher) Publish(ctx context.Context, m storage.OutboxMessage) error {
-	key, known := routingKeys[m.Type]
-	if !known {
-		return fmt.Errorf("unknown message type %q", m.Type)
-	}
-
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if err := p.connect(); err != nil {
@@ -61,7 +52,7 @@ func (p *Publisher) Publish(ctx context.Context, m storage.OutboxMessage) error 
 
 	messageID := strconv.FormatUint(m.ID, 10)
 	// Mandatory: an unroutable message comes back instead of being silently dropped.
-	confirm, err := p.channel.PublishWithDeferredConfirmWithContext(ctx, exchange, key, true, false, amqp.Publishing{
+	confirm, err := p.channel.PublishWithDeferredConfirmWithContext(ctx, exchange, routingKey, true, false, amqp.Publishing{
 		ContentType:  "application/json",
 		DeliveryMode: amqp.Persistent,
 		Type:         m.Type,
@@ -83,7 +74,7 @@ func (p *Publisher) Publish(ctx context.Context, m storage.OutboxMessage) error 
 	select {
 	case returned := <-p.returns:
 		if returned.MessageId == messageID {
-			return fmt.Errorf("%w: %s (%s)", ErrUnroutable, key, returned.ReplyText)
+			return fmt.Errorf("%w: %s (%s)", ErrUnroutable, routingKey, returned.ReplyText)
 		}
 	default:
 	}

@@ -112,11 +112,3 @@ func TestRunStopsWhenTheContextIsCancelled(t *testing.T) {
 		t.Fatal("Run did not stop")
 	}
 }
-
-func TestUnknownMessageTypeIsNotPublished(t *testing.T) {
-	p := NewPublisher("amqp://unused")
-	err := p.Publish(context.Background(), storage.OutboxMessage{ID: 1, Type: "SomethingNew"})
-	if err == nil || !strings.Contains(err.Error(), "unknown message type") {
-		t.Errorf("want an unknown type error, got %v", err)
-	}
-}

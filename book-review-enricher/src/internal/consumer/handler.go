@@ -19,8 +19,6 @@ import (
 const (
 	messageType   = "EnrichReview"
 	attemptHeader = "x-attempt"
-	// A review waiting longer than this is worth a look; in production it would be an alert.
-	longWait = 24 * time.Hour
 )
 
 // waitQueues holds the delay after each failed attempt; the last one repeats with no limit.
@@ -101,9 +99,6 @@ func (h *handler) retryLater(ctx context.Context, d amqp.Delivery, log *slog.Log
 		return
 	}
 	log.Warn("enrichment failed, retrying later", "attempt", attempt, "retry_in", wait.delay.String(), "error", cause)
-	if !d.Timestamp.IsZero() && time.Since(d.Timestamp) > longWait {
-		log.Warn("review has been waiting for more than a day", "waiting", time.Since(d.Timestamp).Round(time.Minute).String())
-	}
 	_ = d.Ack(false)
 }
 
@@ -129,20 +124,8 @@ func decode(d amqp.Delivery) (enrichment.Task, error) {
 }
 
 // attemptOf returns the number of this attempt. The relay does not set the
-// header, so its absence means the first attempt. A value that makes no sense
-// counts as the first attempt too.
+// header, so its absence, or a value that makes no sense, means the first attempt.
 func attemptOf(d amqp.Delivery) int32 {
-	var n int64
-	switch v := d.Headers[attemptHeader].(type) {
-	case int32:
-		n = int64(v)
-	case int64:
-		n = v
-	case int:
-		n = int64(v)
-	}
-	if n < 1 || n > 1_000_000 {
-		return 1
-	}
-	return int32(n)
+	n, _ := d.Headers[attemptHeader].(int32)
+	return max(n, 1)
 }

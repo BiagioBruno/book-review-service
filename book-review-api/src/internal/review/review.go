@@ -39,7 +39,7 @@ type Book struct {
 }
 
 type Author struct {
-	Name      string
-	BirthDate string
-	DeathDate string
+	Name      string `json:"name"`
+	BirthDate string `json:"birth_date"`
+	DeathDate string `json:"death_date"`
 }
