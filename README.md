@@ -9,12 +9,12 @@ It is my solution to the assignment in docs/assignment.md.
 
 ## Documentation
 
-- docs/requirements.md: what the service does, the known limitations and what I left for later.
-- docs/architecture.md: how the system works and what happens when something fails.
-- docs/design-choices.md: the main choices, the alternatives and why.
-- docs/testing.md: the tests, how to run them and what the load tests showed.
-- docs/test_results.md: the results of my last run, with an analysis of the load tests.
-- docs/openapi.yaml: the API specification.
+- [docs/requirements.md](docs/requirements.md): what the service does, the known limitations and what I left for later.
+- [docs/architecture.md](docs/architecture.md): how the system works and what happens when something fails.
+- [docs/design-choices.md](docs/design-choices.md): the main choices, the alternatives and why.
+- [docs/testing.md](docs/testing.md): the tests, how to run them and what the load tests showed.
+- [docs/test_results.md](docs/test_results.md): the results of my last run, with an analysis of the load tests.
+- [docs/openapi.yaml](docs/openapi.yaml): the API specification.
 
 ## How it works
 
