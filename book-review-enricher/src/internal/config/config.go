@@ -50,8 +50,9 @@ func Load() (Config, error) {
 				User:   url.UserPassword(r.required("RABBITMQ_USER"), r.required("RABBITMQ_PASSWORD")),
 				Host:   net.JoinHostPort(r.string("RABBITMQ_HOST", "localhost"), r.string("RABBITMQ_PORT", "5672")),
 			}).String(),
-			Concurrency:   r.int("CONCURRENCY", 10),
-			ShutdownGrace: r.duration("SHUTDOWN_GRACE", 15*time.Second),
+			Concurrency:      r.int("CONCURRENCY", 10),
+			FetchConcurrency: r.int("FETCH_CONCURRENCY", 2),
+			ShutdownGrace:    r.duration("SHUTDOWN_GRACE", 15*time.Second),
 		},
 		BookCacheTTL: r.duration("BOOK_CACHE_TTL", 7*24*time.Hour),
 	}

@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/testcontainers/testcontainers-go/modules/mariadb"
 
 	"book-review-enricher/internal/enrichment"
@@ -59,16 +61,14 @@ func newReview(t *testing.T, workID string) enrichment.Task {
 	t.Helper()
 	ctx := context.Background()
 	task := enrichment.Task{ReviewID: uuid.Must(uuid.NewV7()), WorkID: workID}
-	if _, err := testDB.ExecContext(ctx, `
+	_, err := testDB.ExecContext(ctx, `
 		INSERT INTO cached_books (openlibrary_work_id, created_at) VALUES (?, ?)
-		ON DUPLICATE KEY UPDATE openlibrary_work_id = openlibrary_work_id`, workID, now); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := testDB.ExecContext(ctx, `
+		ON DUPLICATE KEY UPDATE openlibrary_work_id = openlibrary_work_id`, workID, now)
+	require.NoError(t, err)
+	_, err = testDB.ExecContext(ctx, `
 		INSERT INTO book_reviews (id, openlibrary_work_id, review_text, score, status, created_at, updated_at)
-		VALUES (?, ?, 'Great', 9, 'PROCESSING', ?, ?)`, task.ReviewID.String(), workID, now, now); err != nil {
-		t.Fatal(err)
-	}
+		VALUES (?, ?, 'Great', 9, 'PROCESSING', ?, ?)`, task.ReviewID.String(), workID, now, now)
+	require.NoError(t, err)
 	return task
 }
 
@@ -81,11 +81,10 @@ type storedReview struct {
 func reviewRow(t *testing.T, id uuid.UUID) storedReview {
 	t.Helper()
 	var r storedReview
-	if err := testDB.QueryRowContext(context.Background(),
+	err := testDB.QueryRowContext(context.Background(),
 		`SELECT status, review_text, score, failure_reason FROM book_reviews WHERE id = ?`, id.String()).
-		Scan(&r.status, &r.text, &r.score, &r.failureReason); err != nil {
-		t.Fatal(err)
-	}
+		Scan(&r.status, &r.text, &r.score, &r.failureReason)
+	require.NoError(t, err)
 	return r
 }
 
@@ -94,12 +93,12 @@ func TestCompleteReviewSavesTheBook(t *testing.T) {
 	store := NewStore(testDB)
 	task := newReview(t, newWorkID())
 
-	if processing, err := store.ReviewIsProcessing(ctx, task.ReviewID); err != nil || !processing {
-		t.Fatalf("ReviewIsProcessing = %v, %v", processing, err)
-	}
-	if cached, err := store.CachedBook(ctx, task.WorkID); err != nil || !cached.EnrichedAt.IsZero() || cached.Unavailable {
-		t.Fatalf("placeholder = %+v, %v", cached, err)
-	}
+	processing, err := store.ReviewIsProcessing(ctx, task.ReviewID)
+	require.NoError(t, err)
+	require.True(t, processing)
+	cached, err := store.CachedBook(ctx, task.WorkID)
+	require.NoError(t, err)
+	require.Equal(t, enrichment.CachedBook{}, cached, "a placeholder")
 
 	book := &enrichment.Book{
 		Title:       "The Adventures of Sherlock Holmes",
@@ -109,32 +108,31 @@ func TestCompleteReviewSavesTheBook(t *testing.T) {
 		CoverURL:    "https://covers.openlibrary.org/b/id/1-M.jpg",
 	}
 	completed, err := store.CompleteReview(ctx, task, book, now)
-	if err != nil || !completed {
-		t.Fatalf("CompleteReview = %v, %v", completed, err)
-	}
+	require.NoError(t, err)
+	require.True(t, completed)
 
-	if r := reviewRow(t, task.ReviewID); r.status != "COMPLETED" || r.text != "Great" || r.score != 9 {
-		t.Errorf("review %+v: completed, text and score untouched", r)
-	}
+	// Completed, with text and score untouched.
+	assert.Equal(t, storedReview{status: "COMPLETED", text: "Great", score: 9}, reviewRow(t, task.ReviewID))
 	var title, authors, subjects, description string
-	testDB.QueryRowContext(ctx, `SELECT title, authors, subjects, description FROM cached_books WHERE openlibrary_work_id = ?`, task.WorkID).
+	err = testDB.QueryRowContext(ctx, `SELECT title, authors, subjects, description FROM cached_books WHERE openlibrary_work_id = ?`, task.WorkID).
 		Scan(&title, &authors, &subjects, &description)
+	require.NoError(t, err)
+	assert.Equal(t, book.Title, title)
 	// The API reads authors with these field names.
-	if title != book.Title || authors != `[{"name":"Arthur Conan Doyle","birth_date":"1859-05-22","death_date":"1930-07-07"}]` ||
-		subjects != `["Detective","Fiction"]` || len([]rune(description)) != maxDescription {
-		t.Errorf("stored %q %s %s, description %d characters", title, authors, subjects, len([]rune(description)))
-	}
-	if cached, _ := store.CachedBook(ctx, task.WorkID); !cached.EnrichedAt.Equal(now) || cached.Unavailable {
-		t.Errorf("cached book %+v, want enriched at %v", cached, now)
-	}
+	assert.JSONEq(t, `[{"name":"Arthur Conan Doyle","birth_date":"1859-05-22","death_date":"1930-07-07"}]`, authors)
+	assert.JSONEq(t, `["Detective","Fiction"]`, subjects)
+	assert.Equal(t, maxDescription, len([]rune(description)), "a description longer than the column is cut")
+	cached, err = store.CachedBook(ctx, task.WorkID)
+	require.NoError(t, err)
+	assert.Equal(t, enrichment.CachedBook{EnrichedAt: now}, cached)
 
 	// The same task again: nothing changes.
-	if completed, err := store.CompleteReview(ctx, task, nil, now); err != nil || completed {
-		t.Errorf("second CompleteReview = %v, %v; want false, nil", completed, err)
-	}
-	if processing, _ := store.ReviewIsProcessing(ctx, task.ReviewID); processing {
-		t.Error("a completed review is no longer processing")
-	}
+	completed, err = store.CompleteReview(ctx, task, nil, now)
+	require.NoError(t, err)
+	assert.False(t, completed, "second CompleteReview")
+	processing, err = store.ReviewIsProcessing(ctx, task.ReviewID)
+	require.NoError(t, err)
+	assert.False(t, processing, "a completed review is no longer processing")
 }
 
 func TestFailReviewMarksTheBookUnavailable(t *testing.T) {
@@ -143,55 +141,48 @@ func TestFailReviewMarksTheBookUnavailable(t *testing.T) {
 	task := newReview(t, newWorkID())
 
 	failed, err := store.FailReview(ctx, task, enrichment.BookUnavailableReason, now)
-	if err != nil || !failed {
-		t.Fatalf("FailReview = %v, %v", failed, err)
-	}
-	if r := reviewRow(t, task.ReviewID); r.status != "FAILED" || r.failureReason.String != enrichment.BookUnavailableReason {
-		t.Errorf("review %+v", r)
-	}
-	if cached, _ := store.CachedBook(ctx, task.WorkID); !cached.Unavailable {
-		t.Error("the book must be marked unavailable")
-	}
+	require.NoError(t, err)
+	require.True(t, failed)
+	r := reviewRow(t, task.ReviewID)
+	assert.Equal(t, "FAILED", r.status)
+	assert.Equal(t, enrichment.BookUnavailableReason, r.failureReason.String)
+	cached, err := store.CachedBook(ctx, task.WorkID)
+	require.NoError(t, err)
+	assert.True(t, cached.Unavailable, "the book must be marked unavailable")
 
 	// The book comes back: a new review completes it and clears the mark.
 	again := newReview(t, task.WorkID)
-	if _, err := store.CompleteReview(ctx, again, &enrichment.Book{Title: "Back", Authors: []enrichment.Author{}, Subjects: []string{}}, now); err != nil {
-		t.Fatal(err)
-	}
-	if cached, _ := store.CachedBook(ctx, task.WorkID); cached.Unavailable {
-		t.Error("a book fetched again is available")
-	}
-	if r := reviewRow(t, task.ReviewID); r.status != "FAILED" {
-		t.Errorf("the earlier failed review must stay FAILED, got %s", r.status)
-	}
+	_, err = store.CompleteReview(ctx, again, &enrichment.Book{Title: "Back", Authors: []enrichment.Author{}, Subjects: []string{}}, now)
+	require.NoError(t, err)
+	cached, err = store.CachedBook(ctx, task.WorkID)
+	require.NoError(t, err)
+	assert.False(t, cached.Unavailable, "a book fetched again is available")
+	assert.Equal(t, "FAILED", reviewRow(t, task.ReviewID).status, "the earlier failed review stays FAILED")
 }
 
 func TestDeletedReviewIsNotRecreated(t *testing.T) {
 	ctx := context.Background()
 	store := NewStore(testDB)
 	task := newReview(t, newWorkID())
-	testDB.ExecContext(ctx, `DELETE FROM book_reviews WHERE id = ?`, task.ReviewID.String())
+	_, err := testDB.ExecContext(ctx, `DELETE FROM book_reviews WHERE id = ?`, task.ReviewID.String())
+	require.NoError(t, err)
 
-	if processing, err := store.ReviewIsProcessing(ctx, task.ReviewID); err != nil || processing {
-		t.Errorf("ReviewIsProcessing = %v, %v", processing, err)
-	}
+	processing, err := store.ReviewIsProcessing(ctx, task.ReviewID)
+	require.NoError(t, err)
+	assert.False(t, processing)
 	completed, err := store.CompleteReview(ctx, task, &enrichment.Book{Title: "T", Authors: []enrichment.Author{}, Subjects: []string{}}, now)
-	if err != nil || completed {
-		t.Errorf("CompleteReview = %v, %v; want false, nil", completed, err)
-	}
-	if failed, err := store.FailReview(ctx, task, "x", now); err != nil || failed {
-		t.Errorf("FailReview = %v, %v; want false, nil", failed, err)
-	}
+	require.NoError(t, err)
+	assert.False(t, completed)
+	failed, err := store.FailReview(ctx, task, "x", now)
+	require.NoError(t, err)
+	assert.False(t, failed)
 	var n int
-	testDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM book_reviews WHERE id = ?`, task.ReviewID.String()).Scan(&n)
-	if n != 0 {
-		t.Error("the deleted review came back")
-	}
+	require.NoError(t, testDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM book_reviews WHERE id = ?`, task.ReviewID.String()).Scan(&n))
+	assert.Equal(t, 0, n, "the deleted review must not come back")
 }
 
 func TestUnknownBookIsNotAnError(t *testing.T) {
 	cached, err := NewStore(testDB).CachedBook(context.Background(), "OL999999W")
-	if err != nil || !cached.EnrichedAt.IsZero() {
-		t.Errorf("CachedBook = %+v, %v", cached, err)
-	}
+	require.NoError(t, err)
+	assert.Equal(t, enrichment.CachedBook{}, cached)
 }

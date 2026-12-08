@@ -17,9 +17,11 @@ ${RABBITMQ_CONTAINER}   %{RABBITMQ_CONTAINER=book-review-e2e-rabbitmq-1}
 *** Keywords ***
 Open Sessions
     [Documentation]    Sessions for the API, nginx in front of it, the WireMock admin API and the
-    ...    RabbitMQ management API.
-    Create Session    api    ${API_URL}
-    Create Session    nginx    ${NGINX_URL}
+    ...    RabbitMQ management API. The API and nginx sessions never retry on their own:
+    ...    otherwise a GET answered 503 with Retry-After would be sent again after the wait,
+    ...    and the tests would not see the answer the client got.
+    Create Session    api    ${API_URL}    max_retries=0
+    Create Session    nginx    ${NGINX_URL}    max_retries=0
     Create Session    wiremock    ${WIREMOCK_URL}
     ${credentials}=    Create List    ${RABBITMQ_USER}    ${RABBITMQ_PASSWORD}
     Create Session    rabbitmq    ${RABBITMQ_URL}    auth=${credentials}

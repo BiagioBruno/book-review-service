@@ -58,7 +58,8 @@ Creating a review:
 
     1. The client sends POST /review.
     2. The API validates the request and checks that the book exists, first in
-       cached_books, then on Open Library if needed.
+       cached_books, then on Open Library if needed. If Open Library is only
+       busy, the check is left to the enricher (at most 1000 books waiting).
     3. In one transaction, the API saves the review (PROCESSING) and a task in
        outbox_messages.
     4. The API answers 202 with the review ID.
@@ -66,9 +67,11 @@ Creating a review:
 Then, in the background:
 
     5. The API sends the task from outbox_messages to RabbitMQ.
-    6. The enricher receives it and gets the book data, from cached_books if
-       the copy is recent enough, otherwise from Open Library.
-    7. The enricher saves the book data and marks the review COMPLETED.
+    6. The enricher receives it. If cached_books has a recent copy of the
+       book, it marks the review COMPLETED at once.
+    7. Otherwise it passes the task to a second queue, for books to fetch.
+       There, the enricher gets the book from Open Library at the pace Open
+       Library allows, saves it and marks the review COMPLETED.
 
 The client polls 'GET /review/{id}' until it gets '200'.
 
@@ -124,14 +127,19 @@ through, and if it succeeds, normal operation resumes.
 ### Bulkhead and rate limiter
 
 Open Library allows only one request per second for anonymous clients, and
-when it is slow, open calls can pile up. Two simple limits protect both
-sides:
+when it is slow, open calls can pile up. Four limits keep this in check:
 
 - the rate limiter keeps the two services, together, within one request per
-  second;
-- the bulkhead allows at most 10 calls in progress at once from the API, and
-  the enricher works on at most 10 tasks at a time. Beyond that, the API
-  answers '503' instead of letting requests pile up.
+  second. A search may wait a moment for its turn; the check of a new book
+  never waits, and is left to the enricher if no call is free;
+- the API has at most 10 calls to Open Library in progress at once. Beyond
+  that, a search gets '503' and a new review is checked later;
+- the API handles at most 500 requests at once, whatever they are. Beyond
+  that it answers '503' with 'Retry-After' at once, instead of letting
+  requests pile up until it runs out of memory;
+- the enricher fetches new books from a queue of their own, with two
+  goroutines, so they never hold up the reviews of books it already has,
+  which ten other goroutines complete at once.
 
 ### Limits for each client
 
@@ -163,9 +171,12 @@ test it without any of them running.
 ## When something goes wrong
 
 - Open Library is slow or down: timeouts, the circuit breaker and retries
-  handle it. Known books keep working thanks to the cache.
+  handle it. Known books keep working thanks to the cache; reviews of new
+  books are refused, since they cannot be checked.
 - RabbitMQ is down: the API keeps working, and tasks wait in the outbox table.
 - MariaDB is down: the API answers '503'.
+- Too many requests at once: the API answers '503' to the extra ones, instead
+  of piling them up until it runs out of memory.
 - A bug in the API: the client gets a '500' with a request ID, and the
   details go to the logs.
 - A bug in the enricher: the task goes to the dead-letter queue.
@@ -175,9 +186,10 @@ test it without any of them running.
 
 Docker Compose starts nginx, MariaDB, RabbitMQ and the two services. A script
 ('run.sh', or 'run.ps1' on Windows) starts everything and runs the tests, and a
-small interactive client ('client.sh' or 'client.ps1') calls the API. Configuration is in a single '.env' file. Each container has a
-memory limit, and the two services a CPU limit too, so no part of the system
-can take all the resources of the machine.
+small interactive client ('client.sh' or 'client.ps1') calls the API.
+Configuration is in a single '.env' file. Each container has a CPU and a
+memory limit, so no part of the system can take all the resources of the
+machine, and Docker restarts any container that stops.
 
 Each service has its own RabbitMQ user, with only the permissions it needs:
 the API can only publish, and the enricher can only read its own queues and

@@ -3,6 +3,7 @@ name: book-review
 services:
   mariadb:
     image: mariadb:13.1.2
+    restart: unless-stopped
     environment:
       MARIADB_ROOT_PASSWORD: ${MARIADB_ROOT_PASSWORD:?}
       MARIADB_DATABASE: ${MARIADB_DATABASE:?}
@@ -14,6 +15,7 @@ services:
     deploy:
       resources:
         limits:
+          cpus: ${MARIADB_CPU_LIMIT:?}
           memory: ${MARIADB_MEMORY_LIMIT:?}
     healthcheck:
       test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
@@ -24,6 +26,7 @@ services:
 
   rabbitmq:
     image: rabbitmq:4.4.1-management
+    restart: unless-stopped
     environment:
       RABBITMQ_DEFAULT_USER: ${RABBITMQ_ADMIN_USER:?}
       RABBITMQ_DEFAULT_PASS: ${RABBITMQ_ADMIN_PASSWORD:?}
@@ -60,6 +63,7 @@ services:
     deploy:
       resources:
         limits:
+          cpus: ${RABBITMQ_CPU_LIMIT:?}
           memory: ${RABBITMQ_MEMORY_LIMIT:?}
     healthcheck:
       # Healthy only once the queues exist, so no service can publish before.
@@ -71,6 +75,7 @@ services:
 
   book-review-api:
     build: ./book-review-api
+    restart: unless-stopped
     environment:
       DB_HOST: mariadb
       DB_NAME: ${MARIADB_DATABASE:?}
@@ -88,6 +93,8 @@ services:
       RABBITMQ_PASSWORD: ${RABBITMQ_API_PASSWORD:?}
       RELAY_INTERVAL: ${API_RELAY_INTERVAL:?}
       RELAY_BATCH_SIZE: ${API_RELAY_BATCH_SIZE:?}
+      MAX_PENDING_BOOKS: ${API_MAX_PENDING_BOOKS:?}
+      MAX_REQUESTS_IN_PROGRESS: ${API_MAX_REQUESTS_IN_PROGRESS:?}
       GOMEMLIMIT: ${API_GOMEMLIMIT:?}
     # No published port: clients go through nginx.
     deploy:
@@ -108,6 +115,7 @@ services:
 
   book-review-enricher:
     build: ./book-review-enricher
+    restart: unless-stopped
     environment:
       DB_HOST: mariadb
       DB_NAME: ${MARIADB_DATABASE:?}
@@ -118,6 +126,7 @@ services:
       RABBITMQ_USER: ${RABBITMQ_ENRICHER_USER:?}
       RABBITMQ_PASSWORD: ${RABBITMQ_ENRICHER_PASSWORD:?}
       CONCURRENCY: ${ENRICHER_CONCURRENCY:?}
+      FETCH_CONCURRENCY: ${ENRICHER_FETCH_CONCURRENCY:?}
       BOOK_CACHE_TTL: ${ENRICHER_BOOK_CACHE_TTL:?}
       OPENLIBRARY_USER_AGENT: ${OPENLIBRARY_USER_AGENT:?}
       OPENLIBRARY_TIMEOUT: ${ENRICHER_OPENLIBRARY_TIMEOUT:?}
@@ -144,6 +153,7 @@ services:
 
   nginx:
     image: nginxinc/nginx-unprivileged:1.30.6-alpine
+    restart: unless-stopped
     environment:
       CLIENT_REQUESTS_PER_SECOND: ${CLIENT_REQUESTS_PER_SECOND:?}
       CLIENT_BURST: ${CLIENT_BURST:?}
@@ -156,6 +166,7 @@ services:
     deploy:
       resources:
         limits:
+          cpus: ${NGINX_CPU_LIMIT:?}
           memory: ${NGINX_MEMORY_LIMIT:?}
     depends_on:
       book-review-api:

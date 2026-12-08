@@ -43,14 +43,14 @@ func run(logger *slog.Logger) error {
 
 	store := storage.NewStore(db)
 	books := openlibrary.NewClient(cfg.OpenLibrary)
-	reviews := service.New(store, books)
+	reviews := service.New(store, books, cfg.MaxPendingBooks)
 	publisher := relay.NewPublisher(cfg.RabbitMQURL)
 	defer publisher.Close()
 
 	gin.SetMode(gin.ReleaseMode)
 	server := &http.Server{
 		Addr:              cfg.HTTPAddr,
-		Handler:           httpapi.NewRouter(reviews, books, store, publisher, logger),
+		Handler:           httpapi.NewRouter(reviews, books, store, publisher, logger, cfg.MaxRequestsInProgress),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		// Longer than the Open Library timeout, so a 504 can still be written.

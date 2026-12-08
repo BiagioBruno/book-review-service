@@ -12,11 +12,14 @@ import (
 	"github.com/google/uuid"
 )
 
-// ErrBookNotFound means Open Library says the book does not exist (any more).
+// ErrBookNotFound means Open Library says the book does not exist, or no longer does.
 var ErrBookNotFound = errors.New("book not found on open library")
 
+// ErrNeedsFetch means the review can be completed only with data from Open Library.
+var ErrNeedsFetch = errors.New("the book must be fetched from open library")
+
 // BookUnavailableReason is shown to the client of a FAILED review.
-const BookUnavailableReason = "book no longer available on Open Library"
+const BookUnavailableReason = "book not found on Open Library"
 
 type Task struct {
 	ReviewID uuid.UUID
@@ -70,9 +73,21 @@ func New(store Store, books BookFetcher, cacheTTL time.Duration, logger *slog.Lo
 	return &Service{store: store, books: books, cacheTTL: cacheTTL, logger: logger, now: time.Now}
 }
 
-// Enrich completes or fails the review. An error means the problem is temporary
-// and the task should be tried again later.
+// Enrich completes or fails the review, fetching the book from Open Library if
+// needed. An error means the problem is temporary and the task should be tried
+// again later.
 func (s *Service) Enrich(ctx context.Context, task Task) error {
+	return s.enrich(ctx, task, true)
+}
+
+// EnrichFromCopy completes the review with the stored copy of the book. When the
+// book must be fetched first it does nothing and returns ErrNeedsFetch, so the
+// task can be passed on to the workers that call Open Library.
+func (s *Service) EnrichFromCopy(ctx context.Context, task Task) error {
+	return s.enrich(ctx, task, false)
+}
+
+func (s *Service) enrich(ctx context.Context, task Task, mayFetch bool) error {
 	log := s.logger.With("review_id", task.ReviewID, "work_id", task.WorkID)
 
 	// A cheap check first: deleted reviews and duplicate tasks need no Open Library call.
@@ -93,6 +108,9 @@ func (s *Service) Enrich(ctx context.Context, task Task) error {
 	hasCopy := !cached.EnrichedAt.IsZero() && !cached.Unavailable
 	if hasCopy && now.Sub(cached.EnrichedAt) < s.cacheTTL {
 		return s.complete(ctx, log, task, nil, now)
+	}
+	if !mayFetch {
+		return ErrNeedsFetch
 	}
 
 	book, err := s.books.FetchBook(ctx, task.WorkID)

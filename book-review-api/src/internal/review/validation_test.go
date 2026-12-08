@@ -1,9 +1,11 @@
 package review
 
 import (
-	"errors"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestValidateNew(t *testing.T) {
@@ -48,20 +50,14 @@ func TestValidateContent(t *testing.T) {
 func assertInvalidFields(t *testing.T, err error, want []string) {
 	t.Helper()
 	if len(want) == 0 {
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
+		require.NoError(t, err)
 		return
 	}
 	var validationErr *ValidationError
-	if !errors.As(err, &validationErr) {
-		t.Fatalf("want a ValidationError, got %v", err)
-	}
+	require.ErrorAs(t, err, &validationErr)
 	var got []string
 	for _, f := range validationErr.Fields {
 		got = append(got, f.Field)
 	}
-	if strings.Join(got, ",") != strings.Join(want, ",") {
-		t.Errorf("invalid fields = %v, want %v", got, want)
-	}
+	assert.Equal(t, want, got)
 }

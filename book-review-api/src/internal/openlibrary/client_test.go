@@ -2,12 +2,15 @@ package openlibrary
 
 import (
 	"context"
-	"errors"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func newTestClient(t *testing.T, handler http.HandlerFunc) (*Client, *atomic.Int32) {
@@ -26,7 +29,7 @@ func testConfig(baseURL string) Config {
 		BaseURL:            baseURL,
 		UserAgent:          "book-review-test (test@example.org)",
 		Timeout:            200 * time.Millisecond,
-		RequestsPerSecond:  1000,
+		RequestsPerSecond:  math.Inf(1), // no rate limit, unless a test sets one
 		MaxConcurrentCalls: 10,
 		BreakerFailures:    5,
 		BreakerOpenTime:    30 * time.Second,
@@ -35,16 +38,12 @@ func testConfig(baseURL string) Config {
 
 func TestSearch(t *testing.T) {
 	client, _ := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/search.json" {
-			t.Errorf("path = %s", r.URL.Path)
-		}
+		assert.Equal(t, "/search.json", r.URL.Path)
 		q := r.URL.Query()
-		if q.Get("q") != "sherlock holmes" || q.Get("page") != "2" || q.Get("limit") != "20" {
-			t.Errorf("unexpected query: %s", r.URL.RawQuery)
-		}
-		if got := r.Header.Get("User-Agent"); got != "book-review-test (test@example.org)" {
-			t.Errorf("User-Agent = %q", got)
-		}
+		assert.Equal(t, "sherlock holmes", q.Get("q"))
+		assert.Equal(t, "2", q.Get("page"))
+		assert.Equal(t, "20", q.Get("limit"))
+		assert.Equal(t, "book-review-test (test@example.org)", r.Header.Get("User-Agent"))
 		w.Write([]byte(`{"numFound": 8692, "docs": [
 			{"key": "/works/OL262421W", "title": "The Adventures of Sherlock Holmes",
 			 "author_name": ["Arthur Conan Doyle"], "cover_i": 6717853, "first_publish_year": 1892},
@@ -54,25 +53,15 @@ func TestSearch(t *testing.T) {
 	})
 
 	result, err := client.Search(context.Background(), "sherlock holmes", 2)
-	if err != nil {
-		t.Fatalf("Search() error: %v", err)
-	}
-	if result.Total != 8692 {
-		t.Errorf("Total = %d, want 8692", result.Total)
-	}
-	if len(result.Books) != 2 {
-		t.Fatalf("got %d books, want 2 (editions are skipped)", len(result.Books))
-	}
-	first := result.Books[0]
-	if first.ID != "OL262421W" || first.Authors[0] != "Arthur Conan Doyle" || first.FirstPublishYear != 1892 {
-		t.Errorf("unexpected first book: %+v", first)
-	}
-	if first.CoverURL != "https://covers.openlibrary.org/b/id/6717853-M.jpg" {
-		t.Errorf("CoverURL = %q", first.CoverURL)
-	}
-	if result.Books[1].CoverURL != "" {
-		t.Errorf("a book without cover got CoverURL %q", result.Books[1].CoverURL)
-	}
+	require.NoError(t, err)
+	assert.Equal(t, 8692, result.Total)
+	assert.Equal(t, []BookSummary{
+		{
+			ID: "OL262421W", Title: "The Adventures of Sherlock Holmes", Authors: []string{"Arthur Conan Doyle"},
+			FirstPublishYear: 1892, CoverURL: "https://covers.openlibrary.org/b/id/6717853-M.jpg",
+		},
+		{ID: "OL262463W", Title: "Memoirs of Sherlock Holmes"},
+	}, result.Books, "editions are skipped")
 }
 
 func TestSearchPagePastTheEnd(t *testing.T) {
@@ -80,12 +69,8 @@ func TestSearchPagePastTheEnd(t *testing.T) {
 		w.Write([]byte(`{"numFound": 3, "docs": []}`))
 	})
 	result, err := client.Search(context.Background(), "rare", 99)
-	if err != nil {
-		t.Fatalf("Search() error: %v", err)
-	}
-	if result.Total != 3 || result.Books == nil || len(result.Books) != 0 {
-		t.Errorf("got %+v, want total 3 and an empty, non-nil list", result)
-	}
+	require.NoError(t, err)
+	assert.Equal(t, SearchResult{Total: 3, Books: []BookSummary{}}, result, "an empty list, not nil")
 }
 
 func TestWorkExists(t *testing.T) {
@@ -104,9 +89,7 @@ func TestWorkExists(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			client, _ := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path != "/works/OL1W.json" {
-					t.Errorf("path = %s", r.URL.Path)
-				}
+				assert.Equal(t, "/works/OL1W.json", r.URL.Path)
 				if tt.status == http.StatusMovedPermanently {
 					w.Header().Set("Location", "/books/OL1M.json")
 				}
@@ -114,12 +97,8 @@ func TestWorkExists(t *testing.T) {
 				w.Write([]byte(tt.body))
 			})
 			got, err := client.WorkExists(context.Background(), "OL1W")
-			if err != nil {
-				t.Fatalf("WorkExists() error: %v", err)
-			}
-			if got != tt.want {
-				t.Errorf("WorkExists() = %v, want %v", got, tt.want)
-			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
 		})
 	}
 }
@@ -128,17 +107,17 @@ func TestErrors(t *testing.T) {
 	tests := []struct {
 		name    string
 		handler http.HandlerFunc
-		check   func(error) bool
+		want    error
 	}{
 		{
 			name:    "server error",
 			handler: func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusBadGateway) },
-			check:   func(err error) bool { return errors.Is(err, ErrUpstream) },
+			want:    ErrUpstream,
 		},
 		{
 			name:    "unreadable response",
 			handler: func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("<html>maintenance</html>")) },
-			check:   func(err error) bool { return errors.Is(err, ErrUpstream) },
+			want:    ErrUpstream,
 		},
 		{
 			name: "too slow",
@@ -148,29 +127,28 @@ func TestErrors(t *testing.T) {
 				case <-time.After(time.Second):
 				}
 			},
-			check: func(err error) bool { return errors.Is(err, ErrTimeout) },
-		},
-		{
-			name: "rate limited by Open Library",
-			handler: func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("Retry-After", "7")
-				w.WriteHeader(http.StatusTooManyRequests)
-			},
-			check: func(err error) bool {
-				var unavailable *UnavailableError
-				return errors.As(err, &unavailable) && unavailable.RetryAfter == 7*time.Second
-			},
+			want: ErrTimeout,
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			client, _ := newTestClient(t, tt.handler)
 			_, err := client.WorkExists(context.Background(), "OL1W")
-			if !tt.check(err) {
-				t.Errorf("unexpected error: %v", err)
-			}
+			assert.ErrorIs(t, err, tt.want)
 		})
 	}
+}
+
+func TestRateLimitedByOpenLibrary(t *testing.T) {
+	client, _ := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "7")
+		w.WriteHeader(http.StatusTooManyRequests)
+	})
+	_, err := client.WorkExists(context.Background(), "OL1W")
+	var unavailable *UnavailableError
+	require.ErrorAs(t, err, &unavailable)
+	assert.Equal(t, 7*time.Second, unavailable.RetryAfter)
+	assert.True(t, unavailable.IsBusy(), "Open Library works, it only asks to slow down")
 }
 
 func TestCircuitBreakerOpensAfterConsecutiveFailures(t *testing.T) {
@@ -178,19 +156,16 @@ func TestCircuitBreakerOpensAfterConsecutiveFailures(t *testing.T) {
 		w.WriteHeader(http.StatusInternalServerError)
 	})
 	for range 5 {
-		if _, err := client.WorkExists(context.Background(), "OL1W"); !errors.Is(err, ErrUpstream) {
-			t.Fatalf("want ErrUpstream before the circuit opens, got %v", err)
-		}
+		_, err := client.WorkExists(context.Background(), "OL1W")
+		require.ErrorIs(t, err, ErrUpstream, "before the circuit opens")
 	}
 
 	_, err := client.WorkExists(context.Background(), "OL1W")
 	var unavailable *UnavailableError
-	if !errors.As(err, &unavailable) || unavailable.RetryAfter != 30*time.Second {
-		t.Fatalf("want UnavailableError with the open time, got %v", err)
-	}
-	if calls.Load() != 5 {
-		t.Errorf("Open Library was called %d times, want 5: an open circuit must not call it", calls.Load())
-	}
+	require.ErrorAs(t, err, &unavailable)
+	assert.Equal(t, 30*time.Second, unavailable.RetryAfter)
+	assert.False(t, unavailable.IsBusy(), "an open circuit means Open Library is failing")
+	assert.Equal(t, int32(5), calls.Load(), "an open circuit must not call Open Library")
 }
 
 func TestCircuitBreakerIgnoresNotFoundAndRateLimits(t *testing.T) {
@@ -206,9 +181,7 @@ func TestCircuitBreakerIgnoresNotFoundAndRateLimits(t *testing.T) {
 	for range 6 {
 		client.WorkExists(context.Background(), "OL1W")
 	}
-	if calls.Load() != 12 {
-		t.Errorf("Open Library was called %d times, want 12: 404 and 429 must not open the circuit", calls.Load())
-	}
+	assert.Equal(t, int32(12), calls.Load(), "404 and 429 must not open the circuit")
 }
 
 func TestCircuitBreakerClosesAfterSuccessfulTrial(t *testing.T) {
@@ -232,12 +205,11 @@ func TestCircuitBreakerClosesAfterSuccessfulTrial(t *testing.T) {
 	failing.Store(false)
 	time.Sleep(60 * time.Millisecond)
 
-	if exists, err := client.WorkExists(context.Background(), "OL1W"); err != nil || !exists {
-		t.Fatalf("trial call: exists=%v err=%v, want true and no error", exists, err)
-	}
-	if _, err := client.WorkExists(context.Background(), "OL1W"); err != nil {
-		t.Errorf("circuit should be closed again, got %v", err)
-	}
+	exists, err := client.WorkExists(context.Background(), "OL1W")
+	require.NoError(t, err, "trial call")
+	assert.True(t, exists)
+	_, err = client.WorkExists(context.Background(), "OL1W")
+	assert.NoError(t, err, "the circuit must be closed again")
 }
 
 func TestBulkheadRejectsCallsBeyondTheLimit(t *testing.T) {
@@ -256,35 +228,60 @@ func TestBulkheadRejectsCallsBeyondTheLimit(t *testing.T) {
 	client := NewClient(cfg)
 
 	for range 2 {
-		go client.WorkExists(context.Background(), "OL1W")
+		go client.Search(context.Background(), "dune", 1)
 	}
 	<-started
 	<-started
 
 	_, err := client.WorkExists(context.Background(), "OL1W")
 	var unavailable *UnavailableError
-	if !errors.As(err, &unavailable) {
-		t.Fatalf("third concurrent call: want UnavailableError, got %v", err)
-	}
+	require.ErrorAs(t, err, &unavailable, "third concurrent call")
+	assert.True(t, unavailable.IsBusy())
 }
 
-func TestRateLimiterGivesUpWhenTheWaitExceedsTheTimeout(t *testing.T) {
+func TestSearchWaitsForItsTurn(t *testing.T) {
 	client, calls := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte(`{"type": {"key": "/type/work"}}`))
+		w.Write([]byte(`{"numFound": 0, "docs": []}`))
+	})
+	client.limiter.SetLimit(20) // one call every 50 ms, with a 200 ms timeout
+
+	for i := range 2 {
+		_, err := client.Search(context.Background(), "dune", 1)
+		require.NoError(t, err, "search %d", i+1)
+	}
+	assert.Equal(t, int32(2), calls.Load(), "Open Library calls")
+}
+
+func TestSearchGivesUpWhenItsTurnComesAfterHalfTheTimeout(t *testing.T) {
+	client, calls := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"numFound": 0, "docs": []}`))
 	})
 	client.limiter.SetLimit(0.5) // one call every two seconds, with a 200 ms timeout
 
-	if _, err := client.WorkExists(context.Background(), "OL1W"); err != nil {
-		t.Fatalf("first call: %v", err)
-	}
-	_, err := client.WorkExists(context.Background(), "OL1W")
+	_, err := client.Search(context.Background(), "dune", 1)
+	require.NoError(t, err, "first search")
+	start := time.Now()
+	_, err = client.Search(context.Background(), "dune", 1)
 	var unavailable *UnavailableError
-	if !errors.As(err, &unavailable) {
-		t.Fatalf("second call: want UnavailableError, got %v", err)
-	}
-	if calls.Load() != 1 {
-		t.Errorf("Open Library was called %d times, want 1", calls.Load())
-	}
+	require.ErrorAs(t, err, &unavailable, "second search")
+	assert.True(t, unavailable.IsBusy())
+	assert.Less(t, time.Since(start), 100*time.Millisecond, "it does not wait for nothing")
+	assert.Equal(t, int32(1), calls.Load(), "Open Library calls")
+}
+
+func TestWorkExistsDoesNotWaitForATurn(t *testing.T) {
+	client, calls := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"type": {"key": "/type/work"}}`))
+	})
+	client.limiter.SetLimit(10) // a search would wait 100 ms for the next call
+
+	_, err := client.WorkExists(context.Background(), "OL1W")
+	require.NoError(t, err, "first check")
+	_, err = client.WorkExists(context.Background(), "OL1W")
+	var unavailable *UnavailableError
+	require.ErrorAs(t, err, &unavailable, "second check, right after")
+	assert.True(t, unavailable.IsBusy())
+	assert.Equal(t, int32(1), calls.Load(), "Open Library calls")
 }
 
 func TestCancelledRequestDoesNotOpenTheCircuit(t *testing.T) {
@@ -295,13 +292,9 @@ func TestCancelledRequestDoesNotOpenTheCircuit(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
 		_, err := client.WorkExists(ctx, "OL1W")
 		cancel()
-		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("want the caller's context error, got %v", err)
-		}
+		require.ErrorIs(t, err, context.DeadlineExceeded, "the caller's context error")
 	}
-	if state := client.breaker.State().String(); state != "closed" {
-		t.Errorf("circuit is %s, want closed", state)
-	}
+	assert.Equal(t, "closed", client.breaker.State().String())
 }
 
 func TestTimeoutsOpenTheCircuit(t *testing.T) {
@@ -309,13 +302,11 @@ func TestTimeoutsOpenTheCircuit(t *testing.T) {
 		<-r.Context().Done()
 	})
 	for range 5 {
-		if _, err := client.WorkExists(context.Background(), "OL1W"); !errors.Is(err, ErrTimeout) {
-			t.Fatalf("want ErrTimeout, got %v", err)
-		}
+		_, err := client.WorkExists(context.Background(), "OL1W")
+		require.ErrorIs(t, err, ErrTimeout)
 	}
 	_, err := client.WorkExists(context.Background(), "OL1W")
 	var unavailable *UnavailableError
-	if !errors.As(err, &unavailable) || calls.Load() != 5 {
-		t.Errorf("after 5 timeouts: err=%v, calls=%d; want an open circuit and 5 calls", err, calls.Load())
-	}
+	assert.ErrorAs(t, err, &unavailable, "after 5 timeouts the circuit is open")
+	assert.Equal(t, int32(5), calls.Load(), "Open Library calls")
 }

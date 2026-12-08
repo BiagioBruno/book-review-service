@@ -12,6 +12,13 @@ services:
       JVM_ARGS: -Xms256m -Xmx768m
     volumes:
       - ./tests/load:/load
+    # JMeter and WireMock get their own CPUs, next to the 4 of the service, so
+    # they never take CPU from it: 7.5 of the 8 CPUs of the machine in all.
+    deploy:
+      resources:
+        limits:
+          cpus: "2.5"
+          memory: 1G
 
   observer:
     image: docker:29-cli
@@ -22,6 +29,9 @@ services:
       RESULTS: /load/results/${LOAD_SCENARIO:-manual}
       RABBITMQ_OUTAGE_AT: ${RABBITMQ_OUTAGE_AT:-0}
       RABBITMQ_OUTAGE_SECONDS: ${RABBITMQ_OUTAGE_SECONDS:-60}
+      # To read the length of the queue from the management API.
+      RABBITMQ_ADMIN_USER: ${RABBITMQ_ADMIN_USER:?}
+      RABBITMQ_ADMIN_PASSWORD: ${RABBITMQ_ADMIN_PASSWORD:?}
     volumes:
       - ./tests/load:/load
       # Reads the container stats and stops RabbitMQ. It gives control of
@@ -37,6 +47,7 @@ services:
     deploy:
       resources:
         limits:
+          cpus: "1.0"
           memory: 512M
     healthcheck:
       test: ["CMD", "curl", "-fs", "http://localhost:8080/__admin/health"]
@@ -49,10 +60,8 @@ services:
 
   book-review-api:
     environment:
+      # The limits towards Open Library stay the real ones, as in production.
       OPENLIBRARY_BASE_URL: http://wiremock:8080
-      # WireMock has no rate limit: the load tests measure this service, not
-      # Open Library's usage rules.
-      OPENLIBRARY_REQUESTS_PER_SECOND: "1000"
     depends_on:
       wiremock:
         condition: service_healthy
@@ -60,7 +69,6 @@ services:
   book-review-enricher:
     environment:
       OPENLIBRARY_BASE_URL: http://wiremock:8080
-      OPENLIBRARY_REQUESTS_PER_SECOND: "1000"
     depends_on:
       wiremock:
         condition: service_healthy

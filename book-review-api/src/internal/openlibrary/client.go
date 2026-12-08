@@ -25,13 +25,21 @@ var (
 )
 
 // UnavailableError means the call was not made, or was refused, and can be
-// tried again after RetryAfter.
+// tried again after RetryAfter. Busy tells why: Open Library works but cannot
+// be called right now (our own limits, or it asked us to slow down), as opposed
+// to the circuit being open because Open Library keeps failing.
 type UnavailableError struct {
 	RetryAfter time.Duration
+	Busy       bool
 }
 
 func (e *UnavailableError) Error() string {
 	return "open library is temporarily unavailable"
+}
+
+// IsBusy reports whether Open Library works but cannot be called right now.
+func (e *UnavailableError) IsBusy() bool {
+	return e.Busy
 }
 
 type Config struct {
@@ -83,18 +91,19 @@ func NewClient(cfg Config) *Client {
 	}
 }
 
-// get calls Open Library and returns any answer below 500. Errors are
-// ErrUpstream, ErrTimeout, *UnavailableError or the caller's context error.
-func (c *Client) get(ctx context.Context, path string, query url.Values) (response, error) {
+// get calls Open Library and returns any answer below 500. waitForTurn says
+// whether to wait for a free call under the rate limit or give up at once.
+// Errors are ErrUpstream, ErrTimeout, *UnavailableError or the caller's context error.
+func (c *Client) get(ctx context.Context, path string, query url.Values, waitForTurn bool) (response, error) {
 	select {
 	case c.slots <- struct{}{}:
 		defer func() { <-c.slots }()
 	default:
-		return response{}, &UnavailableError{RetryAfter: time.Second}
+		return response{}, &UnavailableError{RetryAfter: time.Second, Busy: true}
 	}
 
 	resp, err := c.breaker.Execute(func() (response, error) {
-		return c.do(ctx, path, query)
+		return c.do(ctx, path, query, waitForTurn)
 	})
 	if errors.Is(err, gobreaker.ErrOpenState) || errors.Is(err, gobreaker.ErrTooManyRequests) {
 		return response{}, &UnavailableError{RetryAfter: c.cfg.BreakerOpenTime}
@@ -102,16 +111,15 @@ func (c *Client) get(ctx context.Context, path string, query url.Values) (respon
 	return resp, err
 }
 
-func (c *Client) do(parent context.Context, path string, query url.Values) (response, error) {
+func (c *Client) do(parent context.Context, path string, query url.Values, waitForTurn bool) (response, error) {
 	ctx, cancel := context.WithTimeout(parent, c.cfg.Timeout)
 	defer cancel()
 
-	// Wait fails at once if the wait would not end before the timeout.
-	if err := c.limiter.Wait(ctx); err != nil {
+	if err := c.takeTurn(ctx, waitForTurn); err != nil {
 		if parent.Err() != nil {
 			return response{}, parent.Err()
 		}
-		return response{}, &UnavailableError{RetryAfter: time.Second}
+		return response{}, &UnavailableError{RetryAfter: time.Second, Busy: true}
 	}
 
 	target := c.cfg.BaseURL + path
@@ -138,11 +146,34 @@ func (c *Client) do(parent context.Context, path string, query url.Values) (resp
 
 	switch {
 	case httpResp.StatusCode == http.StatusTooManyRequests:
-		return response{}, &UnavailableError{RetryAfter: retryAfter(httpResp.Header.Get("Retry-After"))}
+		return response{}, &UnavailableError{RetryAfter: retryAfter(httpResp.Header.Get("Retry-After")), Busy: true}
 	case httpResp.StatusCode >= 500:
 		return response{}, fmt.Errorf("%w: status %d", ErrUpstream, httpResp.StatusCode)
 	}
 	return response{status: httpResp.StatusCode, body: body}, nil
+}
+
+// takeTurn takes a call under the rate limit. A caller that waits does so only
+// for up to half the timeout, so the call itself always has the other half.
+func (c *Client) takeTurn(ctx context.Context, wait bool) error {
+	turn := c.limiter.Reserve()
+	delay := turn.Delay()
+	if delay == 0 {
+		return nil
+	}
+	if !wait || delay > c.cfg.Timeout/2 {
+		turn.Cancel()
+		return errors.New("no call free under the rate limit")
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		turn.Cancel()
+		return ctx.Err()
+	}
 }
 
 func classifyRequestError(parent context.Context, err error) error {

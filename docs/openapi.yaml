@@ -94,6 +94,13 @@ paths:
         Validates the request, checks that the book exists, saves the review
         and answers immediately. The book data is added in the background;
         poll the URL in the 'Location' header to know when it is ready.
+
+        If Open Library works but is too busy to be asked at that moment, the
+        review is accepted anyway and the book is checked in the background:
+        if it does not exist, the review ends as failed ('422' on
+        'GET /review/{id}'). At most 1000 new books can wait like this; beyond
+        that the answer is '503'. If Open Library is failing, a review of a
+        new book cannot be checked and is refused.
       operationId: createReview
       parameters:
         - $ref: '#/components/parameters/RequestId'
@@ -163,7 +170,29 @@ paths:
         '502':
           $ref: '#/components/responses/OpenLibraryError'
         '503':
-          $ref: '#/components/responses/Unavailable'
+          description: |
+            Nothing was saved. Too many new books are already waiting to be
+            checked, the service is not calling Open Library for a while
+            because it keeps failing, the API is handling too many requests at
+            once, or the API or the database cannot be reached. Try again
+            later.
+          headers:
+            Retry-After:
+              description: Suggested number of seconds to wait, when known.
+              schema:
+                type: integer
+            X-Request-ID:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+              example:
+                type: about:blank
+                title: Service Unavailable
+                status: 503
+                detail: Too many reviews of new books are waiting for Open Library. Try again later.
+                request_id: 0193a1c4-2b7d-7e10-8c3a-6f4e2d1b9a77
         '504':
           $ref: '#/components/responses/OpenLibraryTimeout'
 
@@ -250,7 +279,7 @@ paths:
         '500':
           $ref: '#/components/responses/InternalError'
         '503':
-          $ref: '#/components/responses/Unavailable'
+          $ref: '#/components/responses/ServiceUnavailable'
 
     put:
       tags: [Reviews]
@@ -297,7 +326,7 @@ paths:
         '500':
           $ref: '#/components/responses/InternalError'
         '503':
-          $ref: '#/components/responses/Unavailable'
+          $ref: '#/components/responses/ServiceUnavailable'
 
     delete:
       tags: [Reviews]
@@ -317,7 +346,7 @@ paths:
         '500':
           $ref: '#/components/responses/InternalError'
         '503':
-          $ref: '#/components/responses/Unavailable'
+          $ref: '#/components/responses/ServiceUnavailable'
 
   /healthz:
     get:
@@ -447,12 +476,27 @@ components:
             title: Too Many Requests
             status: 429
             detail: Too many requests from this client. Try again later.
+    ServiceUnavailable:
+      description: |
+        Temporarily unavailable: the API is handling too many requests at
+        once, or the API or the database cannot be reached. Try again later.
+      headers:
+        Retry-After:
+          description: Suggested number of seconds to wait, when known.
+          schema:
+            type: integer
+        X-Request-ID:
+          $ref: '#/components/headers/RequestId'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
     Unavailable:
       description: |
-        Temporarily unavailable: the API or the database cannot be reached, or
-        the service is not calling Open Library for a while (too many failures
-        in a row, too many calls in progress, or the rate limit reached). Try
-        again later.
+        Temporarily unavailable: the API is handling too many requests at
+        once, the API or the database cannot be reached, or the service is not
+        calling Open Library for a while (too many failures in a row, too many
+        calls in progress, or the rate limit reached). Try again later.
       headers:
         Retry-After:
           description: Suggested number of seconds to wait, when known.
@@ -672,7 +716,7 @@ components:
               description: ID of the review.
             reason:
               type: string
-              example: book no longer available on Open Library
+              example: book not found on Open Library
       example:
         type: about:blank
         title: Unprocessable Entity
@@ -680,7 +724,7 @@ components:
         detail: The review could not be completed.
         request_id: 0193a1c4-2b7d-7e10-8c3a-6f4e2d1b9a77
         id: 0193a1b2-7c4e-7d2a-9f1e-3b5c8d9e0a12
-        reason: book no longer available on Open Library
+        reason: book not found on Open Library
 
     Health:
       type: object

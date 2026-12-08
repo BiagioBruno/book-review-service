@@ -14,9 +14,12 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"book-review-api/internal/openlibrary"
 	"book-review-api/internal/review"
+	"book-review-api/internal/service"
 	"book-review-api/internal/storage"
 )
 
@@ -86,7 +89,7 @@ type testServer struct {
 func newTestServer() *testServer {
 	s := &testServer{reviews: &fakeReviews{}, search: &fakeSearch{}, db: &fakeDB{}, broker: &fakeDB{}}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	s.router = NewRouter(s.reviews, s.search, s.db, s.broker, logger)
+	s.router = NewRouter(s.reviews, s.search, s.db, s.broker, logger, 100)
 	return s
 }
 
@@ -104,28 +107,30 @@ func (s *testServer) do(method, target, body string, headers ...string) *httptes
 func decode(t *testing.T, rec *httptest.ResponseRecorder) map[string]any {
 	t.Helper()
 	var body map[string]any
-	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
-		t.Fatalf("response is not JSON: %q", rec.Body.String())
-	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body), "response is not JSON: %q", rec.Body.String())
 	return body
 }
 
 func assertProblem(t *testing.T, rec *httptest.ResponseRecorder, status int) map[string]any {
 	t.Helper()
-	if rec.Code != status {
-		t.Fatalf("status = %d, want %d (body %s)", rec.Code, status, rec.Body.String())
-	}
-	if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/problem+json") {
-		t.Errorf("Content-Type = %q, want application/problem+json", ct)
-	}
+	require.Equal(t, status, rec.Code, "body %s", rec.Body.String())
+	assert.Equal(t, "application/problem+json", rec.Header().Get("Content-Type"))
 	body := decode(t, rec)
-	if body["status"] != float64(status) || body["type"] != "about:blank" || body["title"] == "" {
-		t.Errorf("not a valid problem: %v", body)
-	}
-	if body["request_id"] != rec.Header().Get("X-Request-ID") {
-		t.Errorf("request_id %v does not match the X-Request-ID header %q", body["request_id"], rec.Header().Get("X-Request-ID"))
-	}
+	assert.Equal(t, float64(status), body["status"])
+	assert.Equal(t, "about:blank", body["type"])
+	assert.NotEmpty(t, body["title"])
+	assert.Equal(t, rec.Header().Get("X-Request-ID"), body["request_id"], "request_id must match the X-Request-ID header")
 	return body
+}
+
+// fieldErrors returns the field names listed in the errors of a problem.
+func fieldErrors(body map[string]any) []string {
+	var fields []string
+	errs, _ := body["errors"].([]any)
+	for _, e := range errs {
+		fields = append(fields, e.(map[string]any)["field"].(string))
+	}
+	return fields
 }
 
 func TestCreateReview(t *testing.T) {
@@ -134,16 +139,11 @@ func TestCreateReview(t *testing.T) {
 
 	rec := s.do(http.MethodPost, "/review", `{"id": "OL262421W", "review": "Great stories", "score": 9}`)
 
-	if rec.Code != http.StatusAccepted {
-		t.Fatalf("status = %d, want 202 (body %s)", rec.Code, rec.Body.String())
-	}
-	if loc := rec.Header().Get("Location"); loc != "/review/"+reviewID1.String() {
-		t.Errorf("Location = %q", loc)
-	}
+	require.Equal(t, http.StatusAccepted, rec.Code, "body %s", rec.Body.String())
+	assert.Equal(t, "/review/"+reviewID1.String(), rec.Header().Get("Location"))
 	body := decode(t, rec)
-	if body["id"] != reviewID1.String() || body["status"] != "processing" {
-		t.Errorf("body = %v", body)
-	}
+	assert.Equal(t, reviewID1.String(), body["id"])
+	assert.Equal(t, "processing", body["status"])
 }
 
 func TestCreateReviewRejectsUnreadableBodies(t *testing.T) {
@@ -169,10 +169,7 @@ func TestCreateReviewRejectsUnreadableBodies(t *testing.T) {
 func TestWrongTypeNamesTheField(t *testing.T) {
 	s := newTestServer()
 	body := assertProblem(t, s.do(http.MethodPost, "/review", `{"id": "OL1W", "review": "x", "score": "9"}`), http.StatusBadRequest)
-	errs, _ := body["errors"].([]any)
-	if len(errs) != 1 || errs[0].(map[string]any)["field"] != "score" {
-		t.Errorf("errors = %v, want one entry for score", body["errors"])
-	}
+	assert.Equal(t, []string{"score"}, fieldErrors(body))
 }
 
 func TestValidationErrorsListEveryField(t *testing.T) {
@@ -183,14 +180,10 @@ func TestValidationErrorsListEveryField(t *testing.T) {
 	}}
 
 	body := assertProblem(t, s.do(http.MethodPost, "/review", `{"id": "OL1W", "review": "", "score": 0}`), http.StatusUnprocessableEntity)
-	errs, _ := body["errors"].([]any)
-	if len(errs) != 2 {
-		t.Fatalf("errors = %v, want 2 entries", body["errors"])
-	}
-	first := errs[0].(map[string]any)
-	if first["field"] != "score" || first["message"] != "must be between 1 and 10" {
-		t.Errorf("first error = %v", first)
-	}
+	assert.Equal(t, []any{
+		map[string]any{"field": "score", "message": "must be between 1 and 10"},
+		map[string]any{"field": "review", "message": "must not be empty"},
+	}, body["errors"])
 }
 
 func TestErrorsAreMappedToStatusCodes(t *testing.T) {
@@ -203,6 +196,7 @@ func TestErrorsAreMappedToStatusCodes(t *testing.T) {
 		{"review not found", review.ErrNotFound, http.StatusNotFound, ""},
 		{"open library circuit open", &openlibrary.UnavailableError{RetryAfter: 30 * time.Second}, http.StatusServiceUnavailable, "30"},
 		{"open library rate limit, rounded up", &openlibrary.UnavailableError{RetryAfter: 1500 * time.Millisecond}, http.StatusServiceUnavailable, "2"},
+		{"too many books waiting", service.ErrTooManyPendingBooks, http.StatusServiceUnavailable, "60"},
 		{"open library timeout", openlibrary.ErrTimeout, http.StatusGatewayTimeout, ""},
 		{"open library error", openlibrary.ErrUpstream, http.StatusBadGateway, ""},
 		{"database down", storage.ErrUnavailable, http.StatusServiceUnavailable, ""},
@@ -213,13 +207,9 @@ func TestErrorsAreMappedToStatusCodes(t *testing.T) {
 			s := newTestServer()
 			s.reviews.err = tt.err
 			rec := s.do(http.MethodPost, "/review", `{"id": "OL1W", "review": "x", "score": 5}`)
-			body := assertProblem(t, rec, tt.status)
-			if got := rec.Header().Get("Retry-After"); got != tt.retryAfter {
-				t.Errorf("Retry-After = %q, want %q", got, tt.retryAfter)
-			}
-			if strings.Contains(rec.Body.String(), "secret detail") {
-				t.Errorf("internal details leaked: %v", body)
-			}
+			assertProblem(t, rec, tt.status)
+			assert.Equal(t, tt.retryAfter, rec.Header().Get("Retry-After"))
+			assert.NotContains(t, rec.Body.String(), "secret detail", "internal details must not leak")
 		})
 	}
 }
@@ -229,47 +219,39 @@ func TestGetReviewAnswersAccordingToTheStatus(t *testing.T) {
 		s := newTestServer()
 		s.reviews.review = sampleReview(review.StatusProcessing)
 		rec := s.do(http.MethodGet, "/review/"+reviewID1.String(), "")
-		if rec.Code != http.StatusAccepted || rec.Header().Get("Retry-After") == "" {
-			t.Fatalf("status = %d, Retry-After = %q; want 202 with Retry-After", rec.Code, rec.Header().Get("Retry-After"))
-		}
-		book := decode(t, rec)["book"].(map[string]any)
-		if len(book) != 1 || book["id"] != "OL262421W" {
-			t.Errorf("while processing the book must only have its id, got %v", book)
-		}
+		require.Equal(t, http.StatusAccepted, rec.Code)
+		assert.NotEmpty(t, rec.Header().Get("Retry-After"))
+		assert.Equal(t, map[string]any{"id": "OL262421W"}, decode(t, rec)["book"], "while processing the book has only its id")
 	})
 
 	t.Run("completed", func(t *testing.T) {
 		s := newTestServer()
 		s.reviews.review = sampleReview(review.StatusCompleted)
 		rec := s.do(http.MethodGet, "/review/"+reviewID1.String(), "")
-		if rec.Code != http.StatusOK {
-			t.Fatalf("status = %d, want 200", rec.Code)
-		}
+		require.Equal(t, http.StatusOK, rec.Code)
 		body := decode(t, rec)
-		book := body["book"].(map[string]any)
-		if body["status"] != "completed" || body["review"] != "Great stories" || body["score"] != float64(9) ||
-			body["created_at"] != "2026-12-05T10:15:30Z" {
-			t.Errorf("body = %v", body)
-		}
-		author := book["authors"].([]any)[0].(map[string]any)
-		if book["title"] != "The Adventures of Sherlock Holmes" || author["name"] != "Arthur Conan Doyle" ||
-			book["cover_url"] == nil || book["subjects"] == nil {
-			t.Errorf("book = %v", book)
-		}
-		if _, present := book["description"]; present {
-			t.Error("an empty description should be left out")
-		}
+		assert.Equal(t, "completed", body["status"])
+		assert.Equal(t, "Great stories", body["review"])
+		assert.Equal(t, float64(9), body["score"])
+		assert.Equal(t, "2026-12-05T10:15:30Z", body["created_at"])
+		// No description: an empty one is left out.
+		assert.Equal(t, map[string]any{
+			"id":        "OL262421W",
+			"title":     "The Adventures of Sherlock Holmes",
+			"authors":   []any{map[string]any{"name": "Arthur Conan Doyle", "birth_date": "1859"}},
+			"subjects":  []any{"Mystery"},
+			"cover_url": "https://covers.openlibrary.org/b/id/1-M.jpg",
+		}, body["book"])
 	})
 
 	t.Run("failed", func(t *testing.T) {
 		s := newTestServer()
 		failed := sampleReview(review.StatusFailed)
-		failed.FailureReason = "book no longer available on Open Library"
+		failed.FailureReason = "book not found on Open Library"
 		s.reviews.review = failed
 		body := assertProblem(t, s.do(http.MethodGet, "/review/"+reviewID1.String(), ""), http.StatusUnprocessableEntity)
-		if body["id"] != reviewID1.String() || body["reason"] != failed.FailureReason {
-			t.Errorf("body = %v", body)
-		}
+		assert.Equal(t, reviewID1.String(), body["id"])
+		assert.Equal(t, failed.FailureReason, body["reason"])
 	})
 
 	t.Run("not a UUID", func(t *testing.T) {
@@ -283,14 +265,12 @@ func TestUpdateAndDelete(t *testing.T) {
 	s.reviews.review = sampleReview(review.StatusProcessing)
 
 	rec := s.do(http.MethodPut, "/review/"+reviewID1.String(), `{"review": "Better", "score": 10}`)
-	if rec.Code != http.StatusOK || decode(t, rec)["status"] != "processing" {
-		t.Errorf("PUT: status %d, body %s", rec.Code, rec.Body.String())
-	}
+	require.Equal(t, http.StatusOK, rec.Code, "PUT: body %s", rec.Body.String())
+	assert.Equal(t, "processing", decode(t, rec)["status"])
 
 	rec = s.do(http.MethodDelete, "/review/"+reviewID1.String(), "")
-	if rec.Code != http.StatusNoContent || rec.Body.Len() != 0 {
-		t.Errorf("DELETE: status %d, body %q; want 204 and no body", rec.Code, rec.Body.String())
-	}
+	assert.Equal(t, http.StatusNoContent, rec.Code)
+	assert.Empty(t, rec.Body.String(), "DELETE answers with no body")
 
 	assertProblem(t, s.do(http.MethodDelete, "/review/123", ""), http.StatusNotFound)
 }
@@ -303,32 +283,25 @@ func TestSearchBooks(t *testing.T) {
 	}}
 
 	rec := s.do(http.MethodGet, "/book/search?q=++sherlock+holmes+&page=2", "")
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status = %d (body %s)", rec.Code, rec.Body.String())
-	}
-	if s.search.gotQuery != "sherlock holmes" || s.search.gotPage != 2 {
-		t.Errorf("searched %q page %d", s.search.gotQuery, s.search.gotPage)
-	}
+	require.Equal(t, http.StatusOK, rec.Code, "body %s", rec.Body.String())
+	assert.Equal(t, "sherlock holmes", s.search.gotQuery)
+	assert.Equal(t, 2, s.search.gotPage)
 	body := decode(t, rec)
-	if body["count"] != float64(41) || body["page"] != float64(2) || body["has_next"] != true {
-		t.Errorf("41 results, page 2 of 3: body = %v", body)
-	}
+	// 41 results, page 2 of 3.
+	assert.Equal(t, float64(41), body["count"])
+	assert.Equal(t, float64(2), body["page"])
+	assert.Equal(t, true, body["has_next"])
 	results := body["results"].([]any)
-	if len(results) != 2 || results[1].(map[string]any)["authors"] == nil {
-		t.Errorf("results = %v; a book without authors must have an empty list", results)
-	}
+	require.Len(t, results, 2)
+	assert.Equal(t, []any{}, results[1].(map[string]any)["authors"], "a book without authors has an empty list")
 }
 
 func TestSearchLastAndEmptyPages(t *testing.T) {
 	s := newTestServer()
 	s.search.result = openlibrary.SearchResult{Total: 40, Books: []openlibrary.BookSummary{}}
 	body := decode(t, s.do(http.MethodGet, "/book/search?q=x&page=2", ""))
-	if body["has_next"] != false {
-		t.Errorf("page 2 of 2: has_next = %v", body["has_next"])
-	}
-	if results, ok := body["results"].([]any); !ok || len(results) != 0 {
-		t.Errorf("results = %v, want an empty list", body["results"])
-	}
+	assert.Equal(t, false, body["has_next"], "page 2 of 2")
+	assert.Equal(t, []any{}, body["results"], "an empty list, not null")
 }
 
 func TestSearchValidation(t *testing.T) {
@@ -346,9 +319,7 @@ func TestSearchValidation(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			s := newTestServer()
 			assertProblem(t, s.do(http.MethodGet, tt.query, ""), http.StatusBadRequest)
-			if s.search.wasCalled {
-				t.Error("Open Library was called for an invalid search")
-			}
+			assert.False(t, s.search.wasCalled, "Open Library must not be called for an invalid search")
 		})
 	}
 }
@@ -357,31 +328,26 @@ func TestPanicBecomesAGeneric500(t *testing.T) {
 	s := newTestServer()
 	s.reviews.panics = true
 	body := assertProblem(t, s.do(http.MethodPost, "/review", `{"id": "OL1W", "review": "x", "score": 5}`), http.StatusInternalServerError)
-	if body["detail"] != "An unexpected error occurred." {
-		t.Errorf("detail = %v", body["detail"])
-	}
+	assert.Equal(t, "An unexpected error occurred.", body["detail"])
 
 	s.reviews.panics = false
 	s.reviews.review = sampleReview(review.StatusProcessing)
-	if rec := s.do(http.MethodPost, "/review", `{"id": "OL1W", "review": "x", "score": 5}`); rec.Code != http.StatusAccepted {
-		t.Errorf("after a panic the server must keep working, got %d", rec.Code)
-	}
+	rec := s.do(http.MethodPost, "/review", `{"id": "OL1W", "review": "x", "score": 5}`)
+	assert.Equal(t, http.StatusAccepted, rec.Code, "after a panic the server must keep working")
 }
 
 func TestRequestID(t *testing.T) {
 	s := newTestServer()
-	if got := s.do(http.MethodGet, "/healthz", "", "X-Request-ID", "client-id.42").Header().Get("X-Request-ID"); got != "client-id.42" {
-		t.Errorf("a valid client ID must be kept, got %q", got)
-	}
+	got := s.do(http.MethodGet, "/healthz", "", "X-Request-ID", "client-id.42").Header().Get("X-Request-ID")
+	assert.Equal(t, "client-id.42", got, "a valid client ID is kept")
+
 	for _, unsafe := range []string{"evil\nlog line", strings.Repeat("a", 65), "a b"} {
 		got := s.do(http.MethodGet, "/healthz", "", "X-Request-ID", unsafe).Header().Get("X-Request-ID")
-		if got == unsafe || uuid.Validate(got) != nil {
-			t.Errorf("unsafe ID %q: got %q, want a generated UUID", unsafe, got)
-		}
+		assert.NoError(t, uuid.Validate(got), "unsafe ID %q must be replaced by a generated UUID", unsafe)
 	}
-	if got := s.do(http.MethodGet, "/healthz", "").Header().Get("X-Request-ID"); uuid.Validate(got) != nil {
-		t.Errorf("missing ID: got %q, want a generated UUID", got)
-	}
+
+	got = s.do(http.MethodGet, "/healthz", "").Header().Get("X-Request-ID")
+	assert.NoError(t, uuid.Validate(got), "a missing ID is replaced by a generated UUID")
 }
 
 func TestHealth(t *testing.T) {
@@ -404,13 +370,43 @@ func TestHealth(t *testing.T) {
 			s := newTestServer()
 			s.db.err, s.broker.err = tt.dbErr, tt.brokerErr
 			rec := s.do(http.MethodGet, "/healthz", "")
-			body := decode(t, rec)
-			checks := body["checks"].(map[string]any)
-			if rec.Code != tt.code || body["status"] != tt.status || checks["database"] != tt.database || checks["rabbitmq"] != tt.amqp {
-				t.Errorf("got %d %v", rec.Code, body)
-			}
+			assert.Equal(t, tt.code, rec.Code)
+			assert.Equal(t, map[string]any{
+				"status": tt.status,
+				"checks": map[string]any{"database": tt.database, "rabbitmq": tt.amqp},
+			}, decode(t, rec))
 		})
 	}
+}
+
+func TestRequestsBeyondTheLimitAreRefusedAtOnce(t *testing.T) {
+	started, release := make(chan struct{}), make(chan struct{})
+	router := gin.New()
+	router.Use(limitRequests(1))
+	router.GET("/slow", func(c *gin.Context) {
+		close(started)
+		<-release
+		c.Status(http.StatusOK)
+	})
+	router.GET("/healthz", func(c *gin.Context) { c.Status(http.StatusOK) })
+	get := func(target string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequestWithContext(context.Background(), http.MethodGet, target, nil))
+		return rec
+	}
+
+	first := make(chan int)
+	go func() { first <- get("/slow").Code }()
+	<-started
+
+	busy := get("/slow")
+	assert.Equal(t, http.StatusServiceUnavailable, busy.Code, "second request while the first is in progress")
+	assert.Equal(t, "1", busy.Header().Get("Retry-After"))
+	assert.Equal(t, http.StatusOK, get("/healthz").Code, "the health check is never refused")
+
+	close(release)
+	assert.Equal(t, http.StatusOK, <-first)
+	assert.Equal(t, http.StatusOK, get("/healthz").Code)
 }
 
 func TestUnknownRoute(t *testing.T) {

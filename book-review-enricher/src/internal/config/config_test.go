@@ -1,9 +1,11 @@
 package config
 
 import (
-	"strings"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func setRequired(t *testing.T) {
@@ -17,30 +19,27 @@ func setRequired(t *testing.T) {
 func TestLoadUsesDefaults(t *testing.T) {
 	setRequired(t)
 	cfg, err := Load()
-	if err != nil {
-		t.Fatalf("Load: %v", err)
-	}
-	if cfg.Consumer.URL != "amqp://rabbit:p%40ss%2Fword@localhost:5672" {
-		t.Errorf("URL = %q: the password must be escaped", cfg.Consumer.URL)
-	}
-	if cfg.HealthAddr != ":8081" || cfg.BookCacheTTL != 7*24*time.Hour || cfg.Consumer.Concurrency != 10 ||
-		cfg.OpenLibrary.Timeout != 10*time.Second || cfg.OpenLibrary.BreakerOpenTime != time.Minute ||
-		cfg.OpenLibrary.RequestsPerSecond != 0.5 {
-		t.Errorf("unexpected defaults: %+v", cfg)
-	}
+	require.NoError(t, err)
+	assert.Equal(t, "amqp://rabbit:p%40ss%2Fword@localhost:5672", cfg.Consumer.URL, "the password must be escaped")
+	assert.Equal(t, ":8081", cfg.HealthAddr)
+	assert.Equal(t, 7*24*time.Hour, cfg.BookCacheTTL)
+	assert.Equal(t, 10, cfg.Consumer.Concurrency)
+	assert.Equal(t, 2, cfg.Consumer.FetchConcurrency)
+	assert.Equal(t, 10*time.Second, cfg.OpenLibrary.Timeout)
+	assert.Equal(t, time.Minute, cfg.OpenLibrary.BreakerOpenTime)
+	assert.Equal(t, 0.5, cfg.OpenLibrary.RequestsPerSecond)
 }
 
 func TestLoadReadsEnvironment(t *testing.T) {
 	setRequired(t)
 	t.Setenv("BOOK_CACHE_TTL", "1h")
 	t.Setenv("CONCURRENCY", "3")
+	t.Setenv("FETCH_CONCURRENCY", "1")
 	cfg, err := Load()
-	if err != nil {
-		t.Fatalf("Load: %v", err)
-	}
-	if cfg.BookCacheTTL != time.Hour || cfg.Consumer.Concurrency != 3 {
-		t.Errorf("environment not applied: %+v", cfg)
-	}
+	require.NoError(t, err)
+	assert.Equal(t, time.Hour, cfg.BookCacheTTL)
+	assert.Equal(t, 3, cfg.Consumer.Concurrency)
+	assert.Equal(t, 1, cfg.Consumer.FetchConcurrency)
 }
 
 func TestLoadReportsEveryProblem(t *testing.T) {
@@ -49,12 +48,8 @@ func TestLoadReportsEveryProblem(t *testing.T) {
 	t.Setenv("BOOK_CACHE_TTL", "a week")
 	t.Setenv("CONCURRENCY", "0")
 	_, err := Load()
-	if err == nil {
-		t.Fatal("want an error")
-	}
+	require.Error(t, err)
 	for _, key := range []string{"DB_PASSWORD", "RABBITMQ_PASSWORD", "BOOK_CACHE_TTL", "CONCURRENCY"} {
-		if !strings.Contains(err.Error(), key) {
-			t.Errorf("error does not mention %s: %v", key, err)
-		}
+		assert.ErrorContains(t, err, key)
 	}
 }

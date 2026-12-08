@@ -9,6 +9,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 type fakeChecker struct{ err error }
@@ -36,12 +39,10 @@ func TestHealth(t *testing.T) {
 			h.ServeHTTP(rec, httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/healthz", nil))
 
 			var body response
-			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
-				t.Fatal(err)
-			}
-			if rec.Code != tt.code || body.Status != tt.status || body.Checks["database"] != tt.database || body.Checks["rabbitmq"] != tt.amqp {
-				t.Errorf("got %d %+v", rec.Code, body)
-			}
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+			assert.Equal(t, tt.code, rec.Code)
+			assert.Equal(t, tt.status, body.Status)
+			assert.Equal(t, map[string]string{"database": tt.database, "rabbitmq": tt.amqp}, body.Checks)
 		})
 	}
 }
@@ -50,7 +51,5 @@ func TestOtherPathsAreNotFound(t *testing.T) {
 	h := Handler(fakeChecker{}, fakeChecker{}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/", nil))
-	if rec.Code != http.StatusNotFound {
-		t.Errorf("status %d, want 404", rec.Code)
-	}
+	assert.Equal(t, http.StatusNotFound, rec.Code)
 }

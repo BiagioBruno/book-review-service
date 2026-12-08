@@ -7,7 +7,8 @@ CREATE TABLE cached_books (
     cover_url           VARCHAR(2048),
     enriched_at         DATETIME(6),
     unavailable_at      DATETIME(6),
-    created_at          DATETIME(6)   NOT NULL
+    created_at          DATETIME(6)   NOT NULL,
+    INDEX pending_books (enriched_at, unavailable_at)
 );
 
 CREATE TABLE book_reviews (

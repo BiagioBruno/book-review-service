@@ -79,6 +79,20 @@ func (s *Store) BookIsKnown(ctx context.Context, workID string) (bool, error) {
 	return known, wrap(err)
 }
 
+// PendingBooks counts the books never fetched that a review is still waiting
+// for. A book whose only review was deleted is not counted: the enricher skips it.
+func (s *Store) PendingBooks(ctx context.Context) (int, error) {
+	var pending int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM cached_books b
+		WHERE b.enriched_at IS NULL AND b.unavailable_at IS NULL
+		  AND EXISTS (
+			SELECT 1 FROM book_reviews r
+			WHERE r.openlibrary_work_id = b.openlibrary_work_id AND r.status = 'PROCESSING'
+		  )`).Scan(&pending)
+	return pending, wrap(err)
+}
+
 // CreateReview saves the review and the task that enriches it in one transaction.
 func (s *Store) CreateReview(ctx context.Context, r review.Review) error {
 	payload, err := json.Marshal(map[string]string{

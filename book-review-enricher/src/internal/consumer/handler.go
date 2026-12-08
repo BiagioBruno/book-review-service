@@ -36,11 +36,13 @@ var workIDPattern = regexp.MustCompile(`^OL[0-9]{1,17}W$`)
 
 type Enricher interface {
 	Enrich(ctx context.Context, task enrichment.Task) error
+	EnrichFromCopy(ctx context.Context, task enrichment.Task) error
 }
 
 // handler turns the outcome of an enrichment into what RabbitMQ must do with the message.
 type handler struct {
-	enricher Enricher
+	// enrich is Enrich for the fetch queue and EnrichFromCopy for the main one.
+	enrich func(ctx context.Context, task enrichment.Task) error
 	// publish sends a message and returns once RabbitMQ has confirmed it.
 	publish func(ctx context.Context, routingKey string, msg amqp.Publishing) error
 	logger  *slog.Logger
@@ -65,41 +67,53 @@ func (h *handler) handle(ctx context.Context, d amqp.Delivery) {
 		return
 	}
 
-	err = h.enricher.Enrich(ctx, task)
+	log = log.With("review_id", task.ReviewID, "work_id", task.WorkID)
+	err = h.enrich(ctx, task)
 	switch {
 	case err == nil:
 		_ = d.Ack(false)
 	case ctx.Err() != nil:
 		// Shutting down: the message goes back to the queue for the next run.
 		_ = d.Nack(false, true)
+	case errors.Is(err, enrichment.ErrNeedsFetch):
+		if h.passOn(ctx, d, fetchQueue, attemptOf(d), log) {
+			log.Info("book not stored yet, passed to the fetch queue")
+		}
 	default:
-		h.retryLater(ctx, d, log.With("review_id", task.ReviewID, "work_id", task.WorkID), err)
+		h.retryLater(ctx, d, log, err)
 	}
 }
 
-// retryLater sends a copy to the right wait queue and acknowledges the original
-// only after RabbitMQ has confirmed the copy. A crash in between leaves a
-// duplicate, which the enrichment ignores.
+// retryLater sends the task to the right wait queue, which gives it back to
+// the main queue after its delay.
 func (h *handler) retryLater(ctx context.Context, d amqp.Delivery, log *slog.Logger, cause error) {
 	attempt := attemptOf(d)
 	wait := waitQueues[min(int(attempt), len(waitQueues))-1]
+	if h.passOn(ctx, d, wait.name, attempt+1, log) {
+		log.Warn("enrichment failed, retrying later", "attempt", attempt, "retry_in", wait.delay.String(), "error", cause)
+	}
+}
 
-	err := h.publish(ctx, wait.name, amqp.Publishing{
-		Headers:      amqp.Table{attemptHeader: attempt + 1},
+// passOn sends a copy of the message to another queue and acknowledges the
+// original only after RabbitMQ has confirmed the copy. A crash in between
+// leaves a duplicate, which the enrichment ignores.
+func (h *handler) passOn(ctx context.Context, d amqp.Delivery, routingKey string, attempt int32, log *slog.Logger) bool {
+	err := h.publish(ctx, routingKey, amqp.Publishing{
+		Headers:      amqp.Table{attemptHeader: attempt},
 		ContentType:  d.ContentType,
 		DeliveryMode: amqp.Persistent,
 		Type:         d.Type,
 		MessageId:    d.MessageId,
-		Timestamp:    d.Timestamp, // creation time of the task, kept across retries
+		Timestamp:    d.Timestamp, // creation time of the task, kept across queues
 		Body:         d.Body,
 	})
 	if err != nil {
-		log.Error("cannot schedule a retry, the message goes back to the queue", "error", err)
+		log.Error("cannot pass the task on, the message goes back to the queue", "queue", routingKey, "error", err)
 		_ = d.Nack(false, true)
-		return
+		return false
 	}
-	log.Warn("enrichment failed, retrying later", "attempt", attempt, "retry_in", wait.delay.String(), "error", cause)
 	_ = d.Ack(false)
+	return true
 }
 
 func decode(d amqp.Delivery) (enrichment.Task, error) {

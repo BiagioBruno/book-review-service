@@ -28,8 +28,7 @@ var (
 // Publisher sends outbox messages to RabbitMQ. It connects on first use and
 // again after any failure, so the API can start and keep working without RabbitMQ.
 type Publisher struct {
-	url string
-
+	url     string
 	mu      sync.Mutex
 	conn    *amqp.Connection
 	channel *amqp.Channel

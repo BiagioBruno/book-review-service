@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<jmeterTestPlan version="1.2" properties="5.0" jmeter="5.6.3">
+  <hashTree>
+    <TestPlan guiclass="TestPlanGui" testclass="TestPlan" testname="One hour">
+      <stringProp name="TestPlan.comments">1100 requests a second of mixed traffic for one hour, a load the service can keep up with for a long time: whether memory or answer times drift over time. Each client sends ten requests (requests.jmx), 80% reads, 5% searches, 10% new reviews (one in ten of a book never seen before) and 5% updates by default. The rate and the length can be changed with -Jschedule=...</stringProp>
+      <boolProp name="TestPlan.functional_mode">false</boolProp>
+      <boolProp name="TestPlan.serialize_threadgroups">false</boolProp>
+      <elementProp name="TestPlan.user_defined_variables" elementType="Arguments" guiclass="ArgumentsPanel" testclass="Arguments">
+        <collectionProp name="Arguments.arguments"/>
+      </elementProp>
+    </TestPlan>
+    <hashTree>
+      <OpenModelThreadGroup guiclass="OpenModelThreadGroupGui" testclass="OpenModelThreadGroup" testname="Clients">
+        <stringProp name="OpenModelThreadGroup.schedule">${__P(schedule,rate(6600/min) random_arrivals(3600 sec) rate(6600/min) pause(30 sec))}</stringProp>
+        <stringProp name="ThreadGroup.on_sample_error">continue</stringProp>
+        <elementProp name="ThreadGroup.main_controller" elementType="OpenModelThreadGroupController"/>
+      </OpenModelThreadGroup>
+      <hashTree>
+        <IncludeController guiclass="IncludeControllerGui" testclass="IncludeController" testname="One request of a client" enabled="true">
+          <stringProp name="IncludeController.includepath">requests.jmx</stringProp>
+        </IncludeController>
+        <hashTree/>
+      </hashTree>
+    </hashTree>
+  </hashTree>
+</jmeterTestPlan>

@@ -1,24 +1,28 @@
 # Test results
 
-These are the results of the last time I ran every test, on 6 December 2026,
+These are the results of the last time I ran every test, on 8 December 2026,
 on my Mac with Docker Desktop (8 CPUs and 4 GB of memory). How each kind of
 test works and how to run it is in docs/testing.md.
 
 In short:
 
-- unit tests: 65 passed out of 65;
-- integration tests: 21 passed out of 21;
-- end-to-end tests: 22 passed out of 22, both with run.sh and with run.ps1
-  (PowerShell 7 on Linux);
-- load tests: the three scenarios passed;
+- unit tests: 76 passed out of 76;
+- integration tests: 23 passed out of 23;
+- end-to-end tests: 26 passed out of 26;
+- load tests: the five runs passed;
 - golangci-lint and shellcheck: no issues.
+
+With its current limits (one CPU each for the API, MariaDB and RabbitMQ, half
+a CPU for the enricher), the service takes about 1600 requests per second of
+mixed traffic, 4000 reads per second, or 500 new reviews per second. The
+details are below.
 
 ## Unit and integration tests
 
     ./run.sh test
     ./run.sh test-integration
 
-All 65 unit tests and 21 integration tests passed, with the race detector on.
+All 76 unit tests and 23 integration tests passed, with the race detector on.
 They take a few seconds and need only Docker, so the quickest way to see their
 result is to run them. 'go test -v' lists each test, if more detail is wanted.
 
@@ -26,8 +30,8 @@ result is to run them. 'go test -v' lists each test, if more detail is wanted.
 
     ./run.sh e2e
 
-All 22 tests passed, with run.sh and with run.ps1. Robot Framework writes its
-own reports, and the ones of my last run are in the project:
+All 26 tests passed. Robot Framework writes its own reports, and the ones of
+my last run are in the project:
 
 - 'tests/e2e/results/report.html': the summary, with each test, its tags,
   its result and how long it took;
@@ -38,129 +42,125 @@ Running the tests again replaces them.
 
 ## Load tests
 
-    ./run.sh load ramp-up
+    ./run.sh load stress-test            (mixed traffic)
+    ./run.sh load stress-test reads
+    ./run.sh load stress-test writes
     ./run.sh load rabbitmq-outage
     ./run.sh load one-hour
 
-All three scenarios passed. Every request got the expected answer, every
-accepted review was completed, nothing was left in the outbox or in the
-dead-letter queue, and no container was restarted. Each scenario has its
-results in 'tests/load/results/<scenario>': 'result.txt' with the checks and
-the numbers, and 'report/index.html', the JMeter report with charts over time.
+All five runs passed. Each one has its results in
+'tests/load/results/<scenario>': 'result.txt' with the checks and the
+numbers, and 'report/index.html', the JMeter report with charts over time.
 
-Two things help reading the numbers. JMeter's users pause between requests,
-like real clients, so the number of requests per second depends on the
-number of users. And WireMock, which takes the place of Open Library, answers
-after 50 to 250 milliseconds on purpose, roughly like the real Open Library on
-a good day: every request that calls it takes at least that long.
+Two things help reading the numbers. The limits towards Open Library are the
+real ones, so the service makes about one search every two seconds and
+fetches about one new book every four: the other searches get '503', and new
+books wait in their queue up to 1000, then get '503' too. Those answers are
+expected, and the 99th percentile below leaves searches and new books out,
+since their time depends on Open Library. And a step of the stress test
+passes only if every container stays under 80% of its CPU, to keep a margin:
+the step after the capacity is often still served, but with no room left.
 
-### Ramp-up: from 0 to 100 users
+### Stress test: mixed traffic
 
-50,703 requests in 7 minutes. This is how the system answered as the users
-grew, minute by minute:
+80% reads, 5% searches, 10% new reviews (one in ten of a book never seen
+before) and 5% updates, with the rate going up every two minutes. 963,000
+requests:
 
-    minute   users   requests/s   mean (ms)   95% (ms)   99% (ms)
-    1           21           18          85        251        387
-    2           41           54          65        256        366
-    3           61           93          42        248        366
-    4           81          132          31        237        362
-    5          100          171          28        230        368
-    6          100          190          28        232        361
-    7          100          188          28        233        369
+    requests/s asked   got    99% (ms)   unexpected   busiest container
+    800                797           3         0.0%   MariaDB, 28% of CPU
+    1200              1198          16         0.0%   MariaDB, 35% of CPU
+    1600              1598          66         0.0%   MariaDB, 49% of CPU
+    2000              1999         825         0.6%   MariaDB, 94% of CPU
+    2400              2408         436         0.9%   MariaDB, 78% of CPU
 
-The requests per second grew with the users, while the answer times did not
-grow at all: the limit was the number of users, not the service. At 100
-users the API used about 18% of a CPU, and at most 22 MiB of memory, out of a
-limit of one CPU and 256 MiB.
+The capacity is 1600 requests per second, and MariaDB is the first limit: at
+2000 it ran out of CPU, answers slowed down and reviews started to wait. The
+API then reached its cap of 500 requests in progress and answered '503' to
+the extra ones, which kept it alive and the answers short; that is why the
+last step looks better than the one before. No container was restarted, all
+86,732 reviews of stored books were completed, and nothing was left in the
+outbox.
 
-The answer times even went down, because of the cache. In the first minute
-most books were new, and a new review had to check its book on Open Library:
-it took 143 milliseconds on average. By the end almost every book was already
-stored, and a new review took 8 to 9 milliseconds.
+### Stress test: reads
 
-By kind of request, over the whole run:
+Only reads of stored reviews. 2,403,000 requests:
 
-- reading, updating and deleting a review took 1 to 2 milliseconds on
-  average, and 7 at most for 99% of them;
-- a new review took 22 milliseconds on average, with the slow ones being the
-  first reviews of a book;
-- a search took 252 milliseconds on average: searches are never stored, so
-  each one waits for WireMock;
-- a review of a book that does not exist took 150 milliseconds, the time for
-  WireMock to answer that it does not know the book.
+    requests/s asked   got    99% (ms)   unexpected   busiest container
+    2000              1997           2         0.0%   API, 44% of CPU
+    3000              2997           2         0.0%   API, 59% of CPU
+    4000              3997           2         0.0%   API, 77% of CPU
+    5000              4998          39         0.0%   API, 90% of CPU
+    6000              6010         288         3.1%   MariaDB, 101% of CPU
 
-The bulkhead answered '503' only once, out of 50,703 requests, when ten calls
-to Open Library happened to be in progress at the same moment.
+The capacity is 4000 reads per second, with 99% of the answers in 2
+milliseconds. Above it the API's CPU is the first limit, then MariaDB's. At
+6000 the extra requests got a quick '503', and nothing broke.
+
+### Stress test: writes
+
+Only new reviews of stored books. 243,000 requests:
+
+    requests/s asked   got    99% (ms)   waiting at the end   busiest container
+    200                199          65                   51   enricher, 30% of CPU
+    300                300          50                  101   enricher, 36% of CPU
+    400                400          28                  260   enricher, 51% of CPU
+    500                499          11                  300   enricher, 75% of CPU
+    600                602           4                    2   enricher, 81% of CPU
+
+The capacity is 500 new reviews per second, and the enricher, with half a
+CPU, is the first limit. Every review was completed while the load was still
+running: the reviews waiting in the outbox and in the queue stayed at a few
+hundred, a second of work or less.
 
 ### RabbitMQ outage
 
-30 users for 6 minutes, 19,001 requests. RabbitMQ was stopped from minute 2
-to minute 3. These are the answer times every 30 seconds:
+1100 requests per second of mixed traffic for 6 minutes, 396,000 requests,
+with RabbitMQ stopped from minute 2 to minute 3:
 
-    from      requests/s   mean (ms)   errors
-    0:00              27          91        0
-    0:30              53          71        0
-    1:00              53          62        0
-    1:30              54          52        0
-    2:00              54          48        0    RabbitMQ stopped
-    2:30              55          46        0    RabbitMQ stopped
-    3:00              56          38        0
-    3:30              56          34        0
-    4:00              56          30        0
-    4:30              56          30        0
-    5:00              56          30        0
-    5:30              56          28        0
+    from     requests/s   mean (ms)   unexpected
+    0:00           1088           2            0
+    1:00           1122           2            0
+    2:00           1089           1            0    RabbitMQ stopped
+    2:30           1068           1            0    RabbitMQ stopped
+    3:00           1150           2            0
+    4:00           1101           2            0
+    5:00           1060           2            0
 
-While RabbitMQ was stopped, nothing changed for the clients: no error, the
-same answer times, the same number of requests. New reviews were saved with
-their task in the outbox table, and the API sent the tasks once RabbitMQ was
-back. In the end all 7,529 reviews were completed, and the outbox was empty.
-The answer times go down over the run for the same reason as in the ramp-up:
-more and more books are already stored.
+Nothing changed for the clients. New reviews were saved with their task in
+the outbox, which grew to about 4,400 tasks, and the API sent them in about
+30 seconds once RabbitMQ was back. All 35,827 reviews of stored books were
+completed.
 
 ### One hour at a steady load
 
-30 users for one hour, 201,836 requests, about 56 per second, and 79,901
-reviews completed. The point of this scenario is to see whether something
-drifts over time: answer times that slowly grow, or memory that is never
-given back. These are the averages of every ten minutes:
+1100 requests per second of mixed traffic for one hour, about 70% of the
+capacity: 3,960,000 requests and 357,127 reviews completed, with no
+unexpected answer. These are the averages of every ten minutes:
 
-    from      requests/s   mean (ms)   99% (ms)   API (MiB)   enricher (MiB)   MariaDB (MiB)   RabbitMQ (MiB)
-    0 min             53          37        366          13               14             152              215
-    10 min            57          27        368          13               15             155              231
-    20 min            57          27        368          13               15             158              222
-    30 min            57          27        369          13               15             160              230
-    40 min            57          27        370          13               15             162              236
-    50 min            57          27        369          13               15             164              231
+    from      requests/s   99% (ms)   API (MiB)   enricher (MiB)   MariaDB (MiB)   RabbitMQ (MiB)
+    0 min           1096         14          12               11             180              221
+    10 min          1095         12          14               13             189              228
+    20 min          1101         12          14               13             196              223
+    30 min          1102         16          14               13             204              232
+    40 min          1098         13          14               13             211              224
+    50 min          1106         12          14               13             218              226
 
-After the first ten minutes, when most books are still new, nothing moved:
-the same requests per second and the same answer times, to the millisecond.
-The two Go services kept the same memory from the start to the end, so
-nothing is kept in memory request after request.
-
-MariaDB and RabbitMQ grew a little, and both for a good reason. MariaDB keeps
-the most used data in memory, and the tables grew by about 80,000 reviews in the
-hour. RabbitMQ grew by about 16 MiB; in an earlier run I looked at this in
-detail, and the memory of the RabbitMQ process itself stays flat: what grows
-is the cache of the files it writes to disk, which the operating system frees
-when it needs the memory. Both are far from their limit of 1 GiB.
-
-A new review took 9 milliseconds on average, and 5 after the first ten
-minutes, since almost every book was already stored. The bulkhead answered
-'503' once in the whole hour, in the first ten minutes.
+Nothing drifted: the same rate and the same answer times all along, and the
+two Go services kept the same memory from the start to the end. MariaDB grew
+a little because it keeps the most used data in memory and the tables grew by
+about 357,000 reviews, still far from its limit.
 
 ### What the numbers do not say
 
 The load ran on one machine, together with JMeter, WireMock and the
-databases, so the numbers show how the service behaves, not the most it can
-take. And the real Open Library allows one call per second, while WireMock
-had no limit: with the real one, reviews of new books would wait their turn in
-the queue, as described in docs/architecture.md, while the answers to the
-clients would stay as fast.
+databases, so the numbers show how the service behaves on this machine, not
+on a real server. JMeter also called the API directly: through nginx, a single
+client would be limited to 20 requests per second.
 
 ## Code checks
 
     ./run.sh lint
 
-golangci-lint found no issues in either service, and shellcheck found none in
-run.sh, client.sh and the load test scripts.
+golangci-lint found no issues in either service. I also ran shellcheck on
+run.sh, client.sh and the load test scripts, with no issues.

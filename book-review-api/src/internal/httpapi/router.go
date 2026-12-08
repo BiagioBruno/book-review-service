@@ -39,11 +39,12 @@ type handler struct {
 	logger  *slog.Logger
 }
 
-func NewRouter(reviews ReviewService, books BookSearcher, db, broker HealthChecker, logger *slog.Logger) http.Handler {
+// NewRouter builds the HTTP API. maxInProgress caps the requests handled at once.
+func NewRouter(reviews ReviewService, books BookSearcher, db, broker HealthChecker, logger *slog.Logger, maxInProgress int) http.Handler {
 	h := &handler{reviews: reviews, books: books, db: db, broker: broker, logger: logger}
 
 	router := gin.New()
-	router.Use(assignRequestID(), h.logRequests(), h.recoverPanics())
+	router.Use(assignRequestID(), h.logRequests(), limitRequests(maxInProgress), h.recoverPanics())
 	router.GET("/book/search", h.searchBooks)
 	router.POST("/review", h.createReview)
 	router.GET("/review/:id", h.getReview)
@@ -70,6 +71,28 @@ func assignRequestID() gin.HandlerFunc {
 		c.Set(requestIDKey, id)
 		c.Header("X-Request-ID", id)
 		c.Next()
+	}
+}
+
+// limitRequests answers 503 at once when maxInProgress requests are already
+// being handled: under overload the extra requests are refused, instead of
+// piling up until the process runs out of memory. The health check always
+// passes, since a busy API is not a broken one.
+func limitRequests(maxInProgress int) gin.HandlerFunc {
+	slots := make(chan struct{}, maxInProgress)
+	return func(c *gin.Context) {
+		if c.Request.URL.Path == "/healthz" {
+			c.Next()
+			return
+		}
+		select {
+		case slots <- struct{}{}:
+			defer func() { <-slots }()
+			c.Next()
+		default:
+			c.Header("Retry-After", "1")
+			writeProblem(c, problem{Status: http.StatusServiceUnavailable, Detail: "The service is busy. Try again in a moment."})
+		}
 	}
 }
 

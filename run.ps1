@@ -10,7 +10,7 @@ $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
 
 $Projects = @("book-review-api", "book-review-enricher")
-$Queues = @("enrich-review", "enrich-review.retry.30s", "enrich-review.retry.2m",
+$Queues = @("enrich-review", "enrich-review.fetch", "enrich-review.retry.30s", "enrich-review.retry.2m",
     "enrich-review.retry.10m", "enrich-review.retry.1h", "enrich-review.dlq")
 $GoImage = "golang:1.27.4"
 $LintImage = "golangci/golangci-lint:v2.15.0"
@@ -97,18 +97,28 @@ function Test-E2E {
 
 # Starts a separate stack with WireMock in place of Open Library, runs one
 # JMeter scenario against it, checks that every accepted review was processed,
-# and removes the stack. Extra arguments go to JMeter, e.g. -Jduration=60
+# and removes the stack. Extra arguments go to JMeter, e.g. -Jschedule=...
 function Test-Load {
     $scenario = if ($ExtraArgs.Count -gt 0) { $ExtraArgs[0] } else { "" }
     $jmeterArgs = @($ExtraArgs | Select-Object -Skip 1)
     $granularity = 10000
     $outage = 0
     switch ($scenario) {
-        "ramp-up" { $props = @("-Jthreads=100", "-Jrampup=300", "-Jduration=420") }
-        "one-hour" { $props = @("-Jthreads=30", "-Jrampup=60", "-Jduration=3600"); $granularity = 60000 }
-        "rabbitmq-outage" { $props = @("-Jthreads=30", "-Jrampup=30", "-Jduration=360"); $outage = 120 }
+        "one-hour" { $jmeter = @("jmeter", "-n", "-t", "one-hour.jmx"); $granularity = 60000 }
+        "rabbitmq-outage" { $jmeter = @("jmeter", "-n", "-t", "rabbitmq-outage.jmx"); $outage = 120 }
+        # The kind of traffic comes next, mixed by default. The steps and the
+        # criteria are in tests/load/stress-test.conf.
+        "stress-test" {
+            $traffic = "mixed"
+            if ($jmeterArgs.Count -gt 0 -and $jmeterArgs[0] -in @("mixed", "reads", "writes")) {
+                $traffic = $jmeterArgs[0]
+                $jmeterArgs = @($jmeterArgs | Select-Object -Skip 1)
+            }
+            $scenario = "stress-test-$traffic"
+            $jmeter = @("--entrypoint", "sh", "jmeter", "stress-test.sh", $traffic)
+        }
         default {
-            Write-Host "Usage: .\run.ps1 load ramp-up|one-hour|rabbitmq-outage [jmeter args]"
+            Write-Host "Usage: .\run.ps1 load one-hour|rabbitmq-outage|stress-test [mixed|reads|writes] [jmeter args]"
             exit 1
         }
     }
@@ -121,8 +131,11 @@ function Test-Load {
     # jmeter is not started by up, so up --build would not build it.
     Invoke-Docker @Load build jmeter
     Invoke-Docker @Load up -d --build --wait
+    # Books and reviews stored before the test, as if the service had been running for a while.
+    Invoke-Docker @Load cp tests/load/load-data.sql mariadb:/tmp/load-data.sql
+    Invoke-Docker @Load exec -T mariadb sh -c "$MariaDB < /tmp/load-data.sql"
     Invoke-Docker @Load up -d observer
-    & docker @Load run --rm jmeter -n -t book-reviews.jmx @props @jmeterArgs `
+    & docker @Load run --rm @jmeter @jmeterArgs `
         "-Jjmeter.reportgenerator.overall_granularity=$granularity" `
         -l "$results/results.jtl" -j "$results/jmeter.log" -e -o "$results/report"
     $status = $LASTEXITCODE
@@ -147,9 +160,11 @@ Usage: .\run.ps1 <command>
   test-integration   unit and integration tests (they start their own MariaDB and RabbitMQ)
   e2e [robot args]   end-to-end tests with Robot Framework, Open Library replaced by WireMock
   load <scenario>    load test with JMeter, Open Library replaced by WireMock; scenarios:
-                       ramp-up           from 0 to 100 users in 5 minutes, then 2 minutes at 100 (7 minutes)
-                       one-hour          30 users for one hour
-                       rabbitmq-outage   30 users for 6 minutes, RabbitMQ stopped for 1 minute after 2
+                       stress-test [mixed|reads|writes]
+                                         a fixed rate of requests, raised in steps until the service cannot
+                                         keep up (settings in tests/load/stress-test.conf, about 10 minutes)
+                       one-hour          1100 requests per second of mixed traffic for one hour
+                       rabbitmq-outage   the same for 6 minutes, RabbitMQ stopped for 1 minute after 2
   lint               golangci-lint on both services
   help               show this list
 

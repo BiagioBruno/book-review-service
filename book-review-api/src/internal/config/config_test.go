@@ -1,9 +1,11 @@
 package config
 
 import (
-	"strings"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestLoadUsesDefaults(t *testing.T) {
@@ -14,19 +16,16 @@ func TestLoadUsesDefaults(t *testing.T) {
 	t.Setenv("RABBITMQ_PASSWORD", "p@ss/word")
 
 	cfg, err := Load()
-	if err != nil {
-		t.Fatalf("Load: %v", err)
-	}
-	if cfg.RabbitMQURL != "amqp://rabbit:p%40ss%2Fword@localhost:5672" {
-		t.Errorf("RabbitMQURL = %q: the password must be escaped", cfg.RabbitMQURL)
-	}
-	if cfg.Relay.Interval != 500*time.Millisecond || cfg.Relay.BatchSize != 100 {
-		t.Errorf("relay defaults: %+v", cfg.Relay)
-	}
-	if cfg.HTTPAddr != ":8080" || cfg.OpenLibrary.Timeout != 5*time.Second ||
-		cfg.OpenLibrary.RequestsPerSecond != 0.5 || cfg.OpenLibrary.BreakerOpenTime != 30*time.Second {
-		t.Errorf("unexpected defaults: %+v", cfg)
-	}
+	require.NoError(t, err)
+	assert.Equal(t, "amqp://rabbit:p%40ss%2Fword@localhost:5672", cfg.RabbitMQURL, "the password must be escaped")
+	assert.Equal(t, 500*time.Millisecond, cfg.Relay.Interval)
+	assert.Equal(t, 100, cfg.Relay.BatchSize)
+	assert.Equal(t, 1000, cfg.MaxPendingBooks)
+	assert.Equal(t, 500, cfg.MaxRequestsInProgress)
+	assert.Equal(t, ":8080", cfg.HTTPAddr)
+	assert.Equal(t, 5*time.Second, cfg.OpenLibrary.Timeout)
+	assert.Equal(t, 0.5, cfg.OpenLibrary.RequestsPerSecond)
+	assert.Equal(t, 30*time.Second, cfg.OpenLibrary.BreakerOpenTime)
 }
 
 func TestLoadReadsEnvironment(t *testing.T) {
@@ -37,14 +36,15 @@ func TestLoadReadsEnvironment(t *testing.T) {
 	t.Setenv("RABBITMQ_PASSWORD", "secret")
 	t.Setenv("OPENLIBRARY_TIMEOUT", "2s")
 	t.Setenv("OPENLIBRARY_REQUESTS_PER_SECOND", "1.5")
+	t.Setenv("MAX_PENDING_BOOKS", "50")
+	t.Setenv("MAX_REQUESTS_IN_PROGRESS", "20")
 
 	cfg, err := Load()
-	if err != nil {
-		t.Fatalf("Load: %v", err)
-	}
-	if cfg.OpenLibrary.Timeout != 2*time.Second || cfg.OpenLibrary.RequestsPerSecond != 1.5 {
-		t.Errorf("environment not applied: %+v", cfg.OpenLibrary)
-	}
+	require.NoError(t, err)
+	assert.Equal(t, 2*time.Second, cfg.OpenLibrary.Timeout)
+	assert.Equal(t, 1.5, cfg.OpenLibrary.RequestsPerSecond)
+	assert.Equal(t, 50, cfg.MaxPendingBooks)
+	assert.Equal(t, 20, cfg.MaxRequestsInProgress)
 }
 
 func TestLoadReportsEveryProblem(t *testing.T) {
@@ -56,12 +56,8 @@ func TestLoadReportsEveryProblem(t *testing.T) {
 	t.Setenv("DB_MAX_OPEN_CONNS", "0")
 
 	_, err := Load()
-	if err == nil {
-		t.Fatal("want an error")
-	}
+	require.Error(t, err)
 	for _, key := range []string{"DB_NAME", "DB_USER", "DB_PASSWORD", "RABBITMQ_PASSWORD", "OPENLIBRARY_TIMEOUT", "DB_MAX_OPEN_CONNS"} {
-		if !strings.Contains(err.Error(), key) {
-			t.Errorf("error does not mention %s: %v", key, err)
-		}
+		assert.ErrorContains(t, err, key)
 	}
 }

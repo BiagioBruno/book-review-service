@@ -2,14 +2,15 @@ package openlibrary
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"book-review-enricher/internal/enrichment"
 )
@@ -93,22 +94,15 @@ func TestFetchBook(t *testing.T) {
 	})
 
 	book, err := client.FetchBook(context.Background(), "OL262421W")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if book.Title != "The Adventures of Sherlock Holmes" || book.Description != "Twelve stories." {
-		t.Errorf("title %q, description %q", book.Title, book.Description)
-	}
-	if book.CoverURL != "https://covers.openlibrary.org/b/id/6717853-M.jpg" {
-		t.Errorf("cover %q: the first valid cover ID must be used", book.CoverURL)
-	}
-	if len(book.Subjects) != 10 || book.Subjects[0] != "a" {
-		t.Errorf("subjects %v, want the first 10", book.Subjects)
-	}
-	want := enrichment.Author{Name: "Arthur Conan Doyle", BirthDate: "1859-05-22", DeathDate: "1930-07-07"}
-	if len(book.Authors) != 1 || book.Authors[0] != want {
-		t.Errorf("authors %+v, want only %+v", book.Authors, want)
-	}
+	require.NoError(t, err)
+	// The first valid cover ID, the first 10 subjects, the authors that were found.
+	assert.Equal(t, enrichment.Book{
+		Title:       "The Adventures of Sherlock Holmes",
+		Authors:     []enrichment.Author{{Name: "Arthur Conan Doyle", BirthDate: "1859-05-22", DeathDate: "1930-07-07"}},
+		Subjects:    []string{"a", "b", "c", "d", "e", "f", "g", "h", "i", "j"},
+		Description: "Twelve stories.",
+		CoverURL:    "https://covers.openlibrary.org/b/id/6717853-M.jpg",
+	}, book)
 }
 
 func TestFetchBookWithLittleData(t *testing.T) {
@@ -116,13 +110,14 @@ func TestFetchBookWithLittleData(t *testing.T) {
 		"/works/OL1W.json": {200, `{"type": {"key": "/type/work"}, "title": "T", "description": "Plain text."}`},
 	})
 	book, err := client.FetchBook(context.Background(), "OL1W")
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Empty lists, not null: they are stored as JSON.
-	if book.Description != "Plain text." || book.CoverURL != "" || book.Authors == nil || book.Subjects == nil {
-		t.Errorf("unexpected book %+v", book)
-	}
+	require.NoError(t, err)
+	// Empty lists, not nil: they are stored as JSON.
+	assert.Equal(t, enrichment.Book{
+		Title:       "T",
+		Authors:     []enrichment.Author{},
+		Subjects:    []string{},
+		Description: "Plain text.",
+	}, book)
 }
 
 func TestFetchBookErrors(t *testing.T) {
@@ -144,27 +139,25 @@ func TestFetchBookErrors(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			_, client := newFakeOpenLibrary(t, tt.routes)
-			if _, err := client.FetchBook(context.Background(), "OL1W"); !errors.Is(err, tt.want) {
-				t.Errorf("err = %v, want %v", err, tt.want)
-			}
+			_, err := client.FetchBook(context.Background(), "OL1W")
+			assert.ErrorIs(t, err, tt.want)
 		})
 	}
 }
 
 func TestTooManyRequestsIsTemporary(t *testing.T) {
 	_, client := newFakeOpenLibrary(t, map[string]route{"/works/OL1W.json": {429, ""}})
+	_, err := client.FetchBook(context.Background(), "OL1W")
 	var unavailable *UnavailableError
-	if _, err := client.FetchBook(context.Background(), "OL1W"); !errors.As(err, &unavailable) || unavailable.RetryAfter != 7*time.Second {
-		t.Errorf("err = %v, want UnavailableError with Retry-After 7s", err)
-	}
+	require.ErrorAs(t, err, &unavailable)
+	assert.Equal(t, 7*time.Second, unavailable.RetryAfter)
 }
 
 func TestSlowAnswerIsATimeout(t *testing.T) {
 	f, client := newFakeOpenLibrary(t, map[string]route{"/works/OL1W.json": {200, `{}`}})
 	f.delay = time.Second
-	if _, err := client.FetchBook(context.Background(), "OL1W"); !errors.Is(err, ErrTimeout) {
-		t.Errorf("err = %v, want ErrTimeout", err)
-	}
+	_, err := client.FetchBook(context.Background(), "OL1W")
+	assert.ErrorIs(t, err, ErrTimeout)
 }
 
 func TestBreakerOpensAfterFailuresAndStopsCalling(t *testing.T) {
@@ -172,13 +165,10 @@ func TestBreakerOpensAfterFailuresAndStopsCalling(t *testing.T) {
 	for range 3 {
 		client.FetchBook(context.Background(), "OL1W")
 	}
+	_, err := client.FetchBook(context.Background(), "OL1W")
 	var unavailable *UnavailableError
-	if _, err := client.FetchBook(context.Background(), "OL1W"); !errors.As(err, &unavailable) {
-		t.Fatalf("err = %v, want UnavailableError once the circuit is open", err)
-	}
-	if n := f.callsTo("/works/OL1W.json"); n != 3 {
-		t.Errorf("%d calls, want 3: an open circuit makes no call", n)
-	}
+	require.ErrorAs(t, err, &unavailable, "once the circuit is open")
+	assert.Equal(t, 3, f.callsTo("/works/OL1W.json"), "an open circuit makes no call")
 }
 
 func TestMissingBooksAndRateLimitsDoNotOpenTheBreaker(t *testing.T) {
@@ -190,12 +180,9 @@ func TestMissingBooksAndRateLimitsDoNotOpenTheBreaker(t *testing.T) {
 		client.FetchBook(context.Background(), "OL1W") // 404
 		client.FetchBook(context.Background(), "OL2W") // 429
 	}
-	if _, err := client.FetchBook(context.Background(), "OL3W"); err != nil {
-		t.Errorf("err = %v: the circuit must still be closed", err)
-	}
-	if f.callsTo("/works/OL1W.json") != 5 {
-		t.Errorf("every 404 must reach Open Library")
-	}
+	_, err := client.FetchBook(context.Background(), "OL3W")
+	assert.NoError(t, err, "the circuit must still be closed")
+	assert.Equal(t, 5, f.callsTo("/works/OL1W.json"), "every 404 must reach Open Library")
 }
 
 func TestShutdownDoesNotOpenTheBreaker(t *testing.T) {
@@ -203,16 +190,12 @@ func TestShutdownDoesNotOpenTheBreaker(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	for range 5 {
-		if _, err := client.FetchBook(ctx, "OL1W"); !errors.Is(err, context.Canceled) {
-			t.Fatalf("err = %v, want context.Canceled", err)
-		}
+		_, err := client.FetchBook(ctx, "OL1W")
+		require.ErrorIs(t, err, context.Canceled)
 	}
-	if _, err := client.FetchBook(context.Background(), "OL1W"); err != nil {
-		t.Errorf("err = %v: stopped calls must not open the circuit", err)
-	}
-	if f.callsTo("/works/OL1W.json") != 1 {
-		t.Errorf("cancelled calls must not reach Open Library")
-	}
+	_, err := client.FetchBook(context.Background(), "OL1W")
+	assert.NoError(t, err, "stopped calls must not open the circuit")
+	assert.Equal(t, 1, f.callsTo("/works/OL1W.json"), "cancelled calls must not reach Open Library")
 }
 
 func TestConcurrentFetchesOfTheSameBookShareOneCall(t *testing.T) {
@@ -220,21 +203,15 @@ func TestConcurrentFetchesOfTheSameBookShareOneCall(t *testing.T) {
 	f.delay = 100 * time.Millisecond
 
 	var wg sync.WaitGroup
-	var failures atomic.Int32
 	for range 10 {
 		wg.Go(func() {
-			if book, err := client.FetchBook(context.Background(), "OL1W"); err != nil || book.Title != "T" {
-				failures.Add(1)
-			}
+			book, err := client.FetchBook(context.Background(), "OL1W")
+			assert.NoError(t, err)
+			assert.Equal(t, "T", book.Title)
 		})
 	}
 	wg.Wait()
-	if failures.Load() != 0 {
-		t.Errorf("%d fetches failed", failures.Load())
-	}
-	if n := f.callsTo("/works/OL1W.json"); n != 1 {
-		t.Errorf("%d calls for 10 concurrent fetches, want 1", n)
-	}
+	assert.Equal(t, 1, f.callsTo("/works/OL1W.json"), "calls for 10 concurrent fetches")
 }
 
 func TestRateLimiterSpacesCalls(t *testing.T) {
@@ -244,7 +221,6 @@ func TestRateLimiterSpacesCalls(t *testing.T) {
 	for i := range 4 {
 		client.FetchBook(context.Background(), fmt.Sprintf("OL%dW", i))
 	}
-	if elapsed := time.Since(start); elapsed < 250*time.Millisecond {
-		t.Errorf("4 calls took %v, want at least 300 ms", elapsed)
-	}
+	// 300 ms in theory; a little less is allowed for the timer's precision.
+	assert.GreaterOrEqual(t, time.Since(start), 250*time.Millisecond, "4 calls")
 }

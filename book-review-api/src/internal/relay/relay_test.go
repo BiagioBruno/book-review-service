@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
+
 	"book-review-api/internal/storage"
 )
 
@@ -64,12 +66,12 @@ func TestPublishesEveryBatchUntilTheOutboxIsEmpty(t *testing.T) {
 
 	r.publishPending(context.Background())
 
-	if len(publisher.published) != 25 || publisher.published[0] != 1 || publisher.published[24] != 25 {
-		t.Errorf("published %v, want 1..25 in order", publisher.published)
+	var want []uint64
+	for i := uint64(1); i <= 25; i++ {
+		want = append(want, i)
 	}
-	if outbox.calls != 3 {
-		t.Errorf("%d batches, want 3 (10 + 10 + 5)", outbox.calls)
-	}
+	assert.Equal(t, want, publisher.published, "every message, in order")
+	assert.Equal(t, 3, outbox.calls, "batches: 10 + 10 + 5")
 }
 
 func TestStopsAtTheFirstFailureAndLogsOutagesOnce(t *testing.T) {
@@ -80,21 +82,14 @@ func TestStopsAtTheFirstFailureAndLogsOutagesOnce(t *testing.T) {
 	for range 3 {
 		r.publishPending(context.Background())
 	}
-	if len(outbox.pending) != 3 {
-		t.Errorf("%d messages left, want all 3 still pending", len(outbox.pending))
-	}
-	if outbox.calls != 3 {
-		t.Errorf("%d batches, want one per round", outbox.calls)
-	}
-	if n := strings.Count(logs.String(), "cannot publish"); n != 1 {
-		t.Errorf("outage logged %d times, want once", n)
-	}
+	assert.Len(t, outbox.pending, 3, "every message is still pending")
+	assert.Equal(t, 3, outbox.calls, "one batch per round")
+	assert.Equal(t, 1, strings.Count(logs.String(), "cannot publish"), "the outage is logged once")
 
 	publisher.err = nil
 	r.publishPending(context.Background())
-	if len(outbox.pending) != 0 || !strings.Contains(logs.String(), "publishing again") {
-		t.Errorf("after recovery: %d pending, logs %q", len(outbox.pending), logs.String())
-	}
+	assert.Empty(t, outbox.pending, "after recovery")
+	assert.Contains(t, logs.String(), "publishing again")
 }
 
 func TestRunStopsWhenTheContextIsCancelled(t *testing.T) {

@@ -196,6 +196,35 @@ Delete While Processing Stays Deleted
     Sleep    4s    reason=the enricher finishes fetching the book in the meantime
     Review Should Answer    ${id}    404
 
+Slow Fetches Do Not Hold Up Reviews Of Stored Books
+    [Tags]    concurrency
+    [Documentation]    Books that must be fetched from Open Library go to a queue of their own, with
+    ...    two workers. While three new books take 8 seconds each to arrive, a review of a book
+    ...    already stored is completed at once; the new ones are completed later.
+    ${stored}=    New Work ID
+    Book Exists    ${stored}
+    ${first}=    Create Review    ${stored}
+    Wait Until Review Answers    ${first}    200
+
+    @{slow_reviews}=    Create List
+    FOR    ${i}    IN RANGE    3
+        ${work_id}=    New Work ID
+        ${work}=    Work    Book
+        ${check}=    Reply    200    ${work}
+        ${slow}=    Reply    200    ${work}    delay=8000
+        Work Answers    ${work_id}    ${check}    ${slow}
+        ${id}=    Create Review    ${work_id}
+        Append To List    ${slow_reviews}    ${id}
+    END
+    Sleep    1s    reason=both fetch workers are waiting for Open Library by now
+
+    ${second}=    Create Review    ${stored}
+    Wait Until Review Answers    ${second}    200    timeout=3s
+    Review Should Answer    ${slow_reviews}[0]    202
+    FOR    ${id}    IN    @{slow_reviews}
+        Wait Until Review Answers    ${id}    200    timeout=30s
+    END
+
 Book Removed Before Enrichment Fails The Review
     [Tags]    concurrency
     [Documentation]    Open Library confirms the book when the review is created, but no longer has
@@ -210,7 +239,7 @@ Book Removed Before Enrichment Fails The Review
 
     ${failed}=    Wait Until Review Answers    ${id}    422
     Should Be Equal    ${failed.json()}[id]    ${id}
-    Should Be Equal    ${failed.json()}[reason]    book no longer available on Open Library
+    Should Be Equal    ${failed.json()}[reason]    book not found on Open Library
 
 Book Change Is Rejected
     [Tags]    concurrency
@@ -226,27 +255,69 @@ Book Change Is Rejected
 
 Circuit Breaker Protects The API From A Failing Open Library
     [Tags]    resilience
-    [Documentation]    After 5 errors in a row from Open Library (each one a 502), the API stops
-    ...    calling it and answers 503 with Retry-After at once. In this test stack the circuit
-    ...    stays open for 2 seconds; after that one trial call goes through and, as Open Library
-    ...    works again, the circuit closes.
+    [Documentation]    After 5 errors in a row from Open Library (each search gets a 502), the API
+    ...    stops calling it and answers 503 with Retry-After at once. In this test stack the
+    ...    circuit stays open for 2 seconds; after that one trial call goes through and, as
+    ...    Open Library works again, the circuit closes.
+    ${query}=    New Work ID
+    Search Fails    ${query}
+    FOR    ${i}    IN RANGE    5
+        ${response}=    GET On Session    api    /book/search    params=q=${query}    expected_status=anything
+        Should Be A Problem    ${response}    502
+    END
+    ${response}=    GET On Session    api    /book/search    params=q=${query}    expected_status=anything
+    Should Be A Problem    ${response}    503
+    Should Not Be Empty    ${response.headers}[Retry-After]
+    ${filter}=    Create Dictionary    method=GET    urlPath=/search.json    queryParameters=${{{"q": {"equalTo": $query}}}}
+    ${calls}=    POST On Session    wiremock    /__admin/requests/count    json=${filter}
+    Should Be Equal As Integers    ${calls.json()}[count]    5    msg=the open circuit must not call Open Library
+
+    Sleep    2.5s    reason=the circuit stays open for 2 seconds in this stack
+    Search Answers    sherlock    1    1
+    GET On Session    api    /book/search    params=q=sherlock    expected_status=200
+
+Review Is Accepted When Open Library Is Busy
+    [Tags]    resilience
+    [Documentation]    When Open Library works but cannot be asked at once (here it answers 429,
+    ...    asking the API to slow down), a review of a new book is still accepted with 202, and
+    ...    the enricher checks the book when it fetches it. Here the book exists, so the review
+    ...    is completed.
+    ${work_id}=    New Work ID
+    ${work}=    Work    Book
+    ${slow_down}=    Reply    429
+    ${ok}=    Reply    200    ${work}
+    Work Answers    ${work_id}    ${slow_down}    ${ok}
+    ${id}=    Create Review    ${work_id}
+
+    ${done}=    Wait Until Review Answers    ${id}    200
+    Should Be Equal    ${done.json()}[book][title]    Book
+    Open Library Should Have Been Called    /works/${work_id}.json    2
+
+Unchecked Review Of An Unknown Book Fails Later
+    [Tags]    resilience
+    [Documentation]    A review of a book the API could not check because Open Library was busy
+    ...    is accepted with 202. When the enricher finds that Open Library does not know the
+    ...    book, the review ends as failed.
+    ${work_id}=    New Work ID
+    ${slow_down}=    Reply    429
+    ${missing}=    Reply    404
+    Work Answers    ${work_id}    ${slow_down}    ${missing}
+    ${id}=    Create Review    ${work_id}
+
+    ${failed}=    Wait Until Review Answers    ${id}    422
+    Should Be Equal    ${failed.json()}[reason]    book not found on Open Library
+
+New Book Is Refused While Open Library Is Failing
+    [Tags]    resilience
+    [Documentation]    When Open Library fails, the API cannot tell whether a new book exists, so
+    ...    the review is refused (here with 502, Open Library returned an error) and nothing is
+    ...    saved. Reviews of books already stored are not affected.
     ${work_id}=    New Work ID
     ${error}=    Reply    500
     Work Answers    ${work_id}    ${error}
     ${body}=    Create Dictionary    id=${work_id}    review=x    score=${5}
-    FOR    ${i}    IN RANGE    5
-        ${response}=    Post Review    ${body}
-        Should Be A Problem    ${response}    502
-    END
     ${response}=    Post Review    ${body}
-    Should Be A Problem    ${response}    503
-    Should Not Be Empty    ${response.headers}[Retry-After]
-    Open Library Should Have Been Called    /works/${work_id}.json    5
-
-    Sleep    2.5s    reason=the circuit stays open for 2 seconds in this stack
-    ${healthy}=    New Work ID
-    Book Exists    ${healthy}
-    Create Review    ${healthy}
+    Should Be A Problem    ${response}    502
 
 Temporary Error Is Retried After A Wait
     [Tags]    resilience
@@ -350,6 +421,15 @@ Search Answers
     ${parameters}=    Evaluate    {"q": {"equalTo": $query}, "page": {"equalTo": $page}}
     ${request}=    Create Dictionary    method=GET    urlPath=/search.json    queryParameters=${parameters}
     ${response}=    Create Dictionary    status=${200}    jsonBody=${body}
+    ${mapping}=    Create Dictionary    request=${request}    response=${response}
+    POST On Session    wiremock    /__admin/mappings    json=${mapping}    expected_status=201
+
+Search Fails
+    [Documentation]    Makes every Open Library search for this query answer 500.
+    [Arguments]    ${query}
+    ${parameters}=    Evaluate    {"q": {"equalTo": $query}}
+    ${request}=    Create Dictionary    method=GET    urlPath=/search.json    queryParameters=${parameters}
+    ${response}=    Create Dictionary    status=${500}
     ${mapping}=    Create Dictionary    request=${request}    response=${response}
     POST On Session    wiremock    /__admin/mappings    json=${mapping}    expected_status=201
 

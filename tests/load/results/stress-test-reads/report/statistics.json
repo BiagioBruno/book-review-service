@@ -1,0 +1,34 @@
+{
+  "GET /review/{id}" : {
+    "transaction" : "GET /review/{id}",
+    "sampleCount" : 2403000,
+    "errorCount" : 22378,
+    "errorPct" : 0.9312526,
+    "meanResTime" : 13.358012068247843,
+    "medianResTime" : 5.0,
+    "minResTime" : 0.0,
+    "maxResTime" : 1027.0,
+    "pct1ResTime" : 96.0,
+    "pct2ResTime" : 128.0,
+    "pct3ResTime" : 227.0,
+    "throughput" : 3742.9498432260084,
+    "receivedKBytesPerSec" : 2225.2507642172322,
+    "sentKBytesPerSec" : 731.0448912550798
+  },
+  "Total" : {
+    "transaction" : "Total",
+    "sampleCount" : 2403000,
+    "errorCount" : 22378,
+    "errorPct" : 0.9312526,
+    "meanResTime" : 13.358012068247843,
+    "medianResTime" : 5.0,
+    "minResTime" : 0.0,
+    "maxResTime" : 1027.0,
+    "pct1ResTime" : 96.0,
+    "pct2ResTime" : 128.0,
+    "pct3ResTime" : 227.0,
+    "throughput" : 3742.9498432260084,
+    "receivedKBytesPerSec" : 2225.2507642172322,
+    "sentKBytesPerSec" : 731.0448912550798
+  }
+}

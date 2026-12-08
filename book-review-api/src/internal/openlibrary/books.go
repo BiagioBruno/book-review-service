@@ -25,7 +25,8 @@ type BookSummary struct {
 	FirstPublishYear int
 }
 
-// Search returns one page of works matching the query.
+// Search returns one page of works matching the query. It waits for its turn
+// under the rate limit, as long as the turn comes within half the timeout.
 func (c *Client) Search(ctx context.Context, query string, page int) (SearchResult, error) {
 	params := url.Values{
 		"q":      {query},
@@ -33,7 +34,7 @@ func (c *Client) Search(ctx context.Context, query string, page int) (SearchResu
 		"limit":  {strconv.Itoa(PageSize)},
 		"fields": {"key,title,author_name,cover_i,first_publish_year"},
 	}
-	resp, err := c.get(ctx, "/search.json", params)
+	resp, err := c.get(ctx, "/search.json", params, true)
 	if err != nil {
 		return SearchResult{}, err
 	}
@@ -72,9 +73,11 @@ func (c *Client) Search(ctx context.Context, query string, page int) (SearchResu
 	return result, nil
 }
 
-// WorkExists tells whether Open Library has a work with this ID.
+// WorkExists tells whether Open Library has a work with this ID. It never waits
+// under the rate limit: when no call is free it returns a busy error at once,
+// so searches get the calls first and the caller can check the work later.
 func (c *Client) WorkExists(ctx context.Context, workID string) (bool, error) {
-	resp, err := c.get(ctx, "/works/"+url.PathEscape(workID)+".json", nil)
+	resp, err := c.get(ctx, "/works/"+url.PathEscape(workID)+".json", nil, false)
 	if err != nil {
 		return false, err
 	}

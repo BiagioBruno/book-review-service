@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 var now = time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
@@ -115,30 +117,52 @@ func TestEnrich(t *testing.T) {
 
 			err := newService(store, books).Enrich(context.Background(), task)
 
-			if !errors.Is(err, tt.wantErr) {
-				t.Fatalf("err = %v, want %v", err, tt.wantErr)
+			if tt.wantErr == nil {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, tt.wantErr)
 			}
-			if books.calls != tt.wantCalls {
-				t.Errorf("%d Open Library calls, want %d", books.calls, tt.wantCalls)
-			}
+			assert.Equal(t, tt.wantCalls, books.calls, "Open Library calls")
 			got := ""
 			switch {
 			case store.completed && store.completedWith != nil:
 				got = "completed with fresh data"
-				if store.completedWith.Title != tt.fetched.Title {
-					t.Errorf("saved %+v, want %+v", store.completedWith, tt.fetched)
-				}
+				assert.Equal(t, tt.fetched, *store.completedWith, "saved book")
 			case store.completed:
 				got = "completed from the cache"
 			case store.failedReason != "":
 				got = "failed"
-				if store.failedReason != BookUnavailableReason {
-					t.Errorf("reason = %q", store.failedReason)
-				}
+				assert.Equal(t, BookUnavailableReason, store.failedReason)
 			}
-			if got != tt.want {
-				t.Errorf("review %q, want %q", got, tt.want)
-			}
+			assert.Equal(t, tt.want, got, "what happened to the review")
+		})
+	}
+}
+
+func TestEnrichFromCopy(t *testing.T) {
+	tests := []struct {
+		name    string
+		cached  CachedBook
+		wantErr error
+		// "completed from the cache" or "" (left for the fetch queue).
+		want string
+	}{
+		{"fresh copy", fresh, nil, "completed from the cache"},
+		{"first review of a book", placeholder, ErrNeedsFetch, ""},
+		{"stale copy", stale, ErrNeedsFetch, ""},
+		{"unavailable book", unavailable, ErrNeedsFetch, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			store := &fakeStore{processing: true, stillProcessing: true, cached: tt.cached}
+			books := &fakeBooks{}
+
+			err := newService(store, books).EnrichFromCopy(context.Background(), task)
+
+			assert.ErrorIs(t, err, tt.wantErr)
+			assert.Equal(t, 0, books.calls, "Open Library calls")
+			assert.Equal(t, tt.want != "", store.completed, "completed")
+			assert.Empty(t, store.failedReason, "failure reason")
 		})
 	}
 }
@@ -146,25 +170,21 @@ func TestEnrich(t *testing.T) {
 func TestDeletedOrDuplicateTaskIsDroppedWithoutCalls(t *testing.T) {
 	store := &fakeStore{processing: false}
 	books := &fakeBooks{}
-	if err := newService(store, books).Enrich(context.Background(), task); err != nil {
-		t.Fatalf("err = %v, want nil: the task must be acknowledged", err)
-	}
-	if books.calls != 0 || store.completed || store.failedReason != "" {
-		t.Errorf("calls %d, completed %v, failed %q: nothing should happen", books.calls, store.completed, store.failedReason)
-	}
+	require.NoError(t, newService(store, books).Enrich(context.Background(), task), "the task must be acknowledged")
+	// Nothing happens.
+	assert.Equal(t, 0, books.calls, "Open Library calls")
+	assert.False(t, store.completed, "completed")
+	assert.Empty(t, store.failedReason, "failure reason")
 }
 
 func TestReviewDeletedDuringTheFetchIsNotAnError(t *testing.T) {
 	store := &fakeStore{processing: true, stillProcessing: false, cached: placeholder}
 	books := &fakeBooks{book: Book{Title: "T"}}
-	if err := newService(store, books).Enrich(context.Background(), task); err != nil {
-		t.Errorf("err = %v, want nil", err)
-	}
+	assert.NoError(t, newService(store, books).Enrich(context.Background(), task))
 }
 
 func TestDatabaseErrorsAreTemporary(t *testing.T) {
 	store := &fakeStore{err: errDatabaseDown}
-	if err := newService(store, &fakeBooks{}).Enrich(context.Background(), task); !errors.Is(err, errDatabaseDown) {
-		t.Errorf("err = %v, want the database error so the task is retried", err)
-	}
+	err := newService(store, &fakeBooks{}).Enrich(context.Background(), task)
+	assert.ErrorIs(t, err, errDatabaseDown, "the database error makes the task be retried")
 }

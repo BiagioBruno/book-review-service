@@ -29,22 +29,9 @@ unreliable and impolite.
 
     ./run.sh test
 
-They live next to the code, as usual in Go, and run with the race detector.
+They live next to the code, as usual in Go.
 Everything outside the code under test (database, RabbitMQ, Open Library) is
-replaced by small hand-written fakes.
-
-The most important ones are:
-
-- the validation rules of a review;
-- the HTTP handlers: every status code, the error format and the headers;
-- the Open Library client, against a fake HTTP server: timeouts, errors,
-  the circuit breaker opening and closing, the rate limiter, and concurrent
-  requests for the same book sharing one call;
-- the enrichment logic, with one case for each situation: book already
-  stored, stored copy too old, book missing on Open Library, Open Library
-  down, review deleted in the meantime;
-- the enricher's message handling: which messages are acknowledged, which go
-  to a wait queue and which go to the dead-letter queue, including a panic.
+replaced by small hand-written fakes. The checks use testify.
 
 ## Integration tests
 
@@ -56,7 +43,8 @@ testcontainers, loaded with the real schema and queue definitions, and removes
 them at the end.
 
 They prove what a fake cannot: that the review and its task are saved in one
-transaction, that two outbox relays never send the same message, that a
+transaction, that the new books waiting for a check are counted once each,
+that two outbox relays never send the same message, that a
 message nobody can receive stays in the outbox, that a review deleted during
 processing is not brought back, and that the enricher routes each message to
 the right queue and finishes its work when it is stopped.
@@ -76,7 +64,7 @@ book when the API checks it, and no longer has it when the enricher fetches
 it. WireMock also counts the calls it receives, which shows when the stored
 copy of a book is used instead of calling Open Library.
 
-All 22 tests are in one suite, 'tests/e2e/test_suite.robot'. Each test is
+All 26 tests are in one suite, 'tests/e2e/test_suite.robot'. Each test is
 tagged with its area:
 
 - environment checks that the test system is ready;
@@ -85,19 +73,24 @@ tagged with its area:
   edition IDs rejected, invalid fields and malformed requests, deletion;
 - search covers search results, pagination and invalid queries;
 - concurrency covers an update and a deletion while a review is being
-  processed, and a book that disappears from Open Library in the meantime;
-- resilience covers the circuit breaker, a temporary error retried after 30
+  processed, a book that disappears from Open Library in the meantime, and
+  slow fetches of new books that must not hold up the reviews of stored
+  books;
+- resilience covers the circuit breaker, reviews of new books accepted when
+  Open Library is busy (completed later, or failed if the book does not
+  exist) and refused when it is failing, a temporary error retried after 30
   seconds, RabbitMQ stopped while reviews keep arriving, and a corrupt message
   moved to the dead-letter queue;
 - limits covers nginx in front of the API: requests pass through it, and a
   client sending too many new reviews gets '429'.
 
 Most tests call the API directly, so the limits of nginx do not get in the
-way; only the limits tests go through nginx. Every test has a short description of what it checks and why. The whole run
-takes about a minute, half of it waiting for the 30-second retry.
+way; only the limits tests go through nginx. Every test has a short
+description of what it checks and why. The whole run takes about a minute,
+half of it waiting for the 30-second retry.
 
-The results are in 'tests/e2e/results': 'report.html' is the summary, and 'log.html'
-shows every step of every test, with the requests and the answers.
+The results are in 'tests/e2e/results': 'report.html' is the summary, and
+'log.html' shows every step of every test, with the requests and the answers.
 
 To run only some tests, add the Robot Framework options, for example one
 area or one test:
@@ -112,73 +105,83 @@ would not be in a shared environment.
 
 ## Load tests
 
-    ./run.sh load ramp-up
+    ./run.sh load stress-test            (mixed traffic)
+    ./run.sh load stress-test reads
+    ./run.sh load stress-test writes
     ./run.sh load one-hour
     ./run.sh load rabbitmq-outage
 
-The load tests use Apache JMeter, in a Docker image built from 'tests/load/Dockerfile'.
-Like the end-to-end tests, they run against a separate copy of the system,
-with Open Library replaced by WireMock and removed at the end. WireMock answers
-every book with made-up data after 50 to 250 milliseconds, roughly like the
-real Open Library on a good day, and its rate limit is lifted in this copy:
-the point is to measure this service, not Open Library's usage rules. The
-containers keep the same CPU and memory limits as the normal system. JMeter
-calls the API directly, not through nginx: all its users come from one IP
-address, and nginx would limit them as a single client.
+The load tests use Apache JMeter, in a Docker image built from
+'tests/load/Dockerfile'. Like the end-to-end tests, they run against a
+separate copy of the system, with Open Library replaced by WireMock, which
+answers after 50 to 400 milliseconds with made-up data. The containers keep
+the same CPU and memory limits as the normal system, and the limits towards
+Open Library are the real ones. JMeter calls the API directly: through nginx,
+all its requests would be limited as a single client.
 
-The test plan is 'tests/load/book-reviews.jmx'. Every virtual user repeats what a
-client does, with a short pause between requests:
+Before each test, 2000 books and 100,000 completed reviews are stored in the
+database. New clients arrive at a fixed rate, whatever the answer times, and
+each sends ten requests picked at random (one per client would ask JMeter to
+start more threads a second than it can). There are three kinds of traffic:
 
-- in one iteration out of five, a search;
-- a new review of one of 2000 books, read back at once;
-- one review out of ten is then updated, and one out of twenty deleted;
-- in one iteration out of twenty, a review of a book that does not exist.
+- mixed, the default: 80% reads of a review, 5% searches, 9% new reviews of
+  a stored book, 1% new reviews of a book never seen before, 5% updates;
+- reads: only reads;
+- writes: only new reviews of a stored book.
 
-At first, most books are new, so many reviews need a call to Open Library to
-check the book. Later almost every book is already stored, which is what a
-real service would see most of the time.
+Searches and new books depend on Open Library, which the service may call
+only once every two seconds. Beyond that a search gets '503', and a review
+of a new book is accepted and checked later, until 1000 books are waiting,
+then it gets '503' too. For these two requests '503' is an expected answer.
 
 There are three scenarios:
 
-- ramp-up: from 0 to 100 users over 5 minutes, then 2 minutes at 100. It
-  shows how answer times change as the load grows.
-- one-hour: 30 users for one hour. It shows whether memory or answer times
-  drift over time.
-- rabbitmq-outage: 30 users for 6 minutes, with RabbitMQ stopped for one
-  minute after two. It shows that reviews keep being accepted during the
-  outage, thanks to the outbox, and are completed once RabbitMQ is back.
+- stress-test: the rate goes up in steps of two minutes, for one kind of
+  traffic. The last step where the service keeps up is its capacity: at
+  least 95% of the rate asked, 99% of the answers under 500 milliseconds
+  (searches and new books aside, since they wait for Open Library), less than
+  1% unexpected answers, every container under 80% of its CPU limit, and at
+  most 2000 reviews waiting in the outbox or in the queue. The settings are
+  in 'tests/load/stress-test.conf'.
+- one-hour: 1100 requests per second of mixed traffic, about 70% of the
+  capacity, for one hour, to see whether memory or answer times drift.
+- rabbitmq-outage: the same traffic for 6 minutes, with RabbitMQ stopped for
+  one minute after two: reviews must keep being accepted, thanks to the
+  outbox, and be completed once RabbitMQ is back.
 
-Each request checks the status code. The requests that call Open Library
-can also get a '503' when ten calls are already in progress: that is the
-bulkhead protecting the API, so it is accepted, and counted in the result.
+Next to JMeter, a small container ('tests/load/observe.sh') records every ten
+seconds the CPU and memory of each container and the reviews waiting in the
+outbox and in the queues; in the outage scenario it also stops and starts
+RabbitMQ. At the end, the script waits for the reviews of stored books to be
+completed and checks the outcome: no unexpected answer (in the stress test,
+step by step), nothing left in the outbox or in the dead-letter queue, no
+container restarted. The reviews of new books still waiting for Open Library
+are counted, not waited for.
 
-Next to JMeter, a small container records the CPU and memory of every
-container every ten seconds, and in the outage scenario it is the one that
-stops and starts RabbitMQ. At the end, the script waits until every accepted
-review has been processed and checks the outcome. A run passes when no answer
-was unexpected, the reviews were completed, nothing is left in the outbox, in
-processing or in the dead-letter queue, and no container was restarted.
+The results are in 'tests/load/results/<scenario>' (for the stress test,
+'stress-test-<kind>'):
 
-The results of each scenario are in 'tests/load/results/<scenario>':
-
-- 'result.txt': whether the run passed, each check with its outcome, the
-  answer times of each kind of request, the reviews in each status at the
-  end, and the memory and CPU of each container;
+- 'result.txt': the outcome, each check, the steps of the stress test, the
+  answer times of each kind of request, the reviews in each status and the
+  memory and CPU of each container;
 - 'report/index.html': the JMeter report, with answer times, throughput and
-  errors over time and for each request;
-- 'docker-stats.csv': CPU and memory of each container every ten seconds;
-- 'events.log': when RabbitMQ was stopped and started.
+  errors over time;
+- 'docker-stats.csv', 'backlog.csv' and 'events.log': what the observer
+  recorded.
 
-The length and the number of users can be changed with JMeter properties,
-for example for a quick run of one minute:
+The rate can be changed with a JMeter property, for example for one minute at
+100 requests per second (600 clients a minute, ten requests each):
 
-    ./run.sh load ramp-up -Jthreads=10 -Jrampup=10 -Jduration=60
+    ./run.sh load one-hour -Jschedule="rate(600/min) random_arrivals(60 sec) pause(30 sec)"
 
 ### What the load tests showed
 
-All three scenarios passed. The answer times stayed flat as the users grew
-and over the whole hour, and RabbitMQ going down made no difference to the
-clients. The numbers, minute by minute, and what they mean are in
+All five runs passed. With its current limits the service takes about 1600
+requests per second of mixed traffic, 4000 reads per second or 500 new
+reviews per second; the first limits are the CPU of MariaDB, of the API and
+of the enricher. Above that the API answers '503' to the extra requests and
+stays up. RabbitMQ going down made no difference to the clients, and nothing
+drifted in an hour at 1100 requests per second. The numbers are in
 docs/test_results.md.
 
 ## Code checks

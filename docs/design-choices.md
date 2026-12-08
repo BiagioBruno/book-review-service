@@ -7,14 +7,14 @@ system works is described in architecture.md.
 ## Go, mostly with the standard library
 
 I wrote both services in Go because it is the language I use most in my work,
-and it also fits this kind of service well: concurrency is part of the language,
-the standard library covers HTTP, JSON, SQL and testing, and each service
-compiles to a single binary that runs in a very small Docker image.
+and it also fits this kind of service well: concurrency is part of the language
+and each service compiles to a single binary that runs in a very small Docker image.
 
 For the HTTP layer of book-review-api I used Gin. With only five endpoints the
 standard router would have been enough, but Gin is the framework I know best,
 and it gives a clear way to organise routes, middleware (request IDs, panic
-recovery, logging) and JSON handling, which keeps the handlers short. The
+recovery, logging, the cap on requests in progress) and JSON handling, which
+keeps the handlers short. The
 enricher has no API apart from a health check, so it uses the standard library
 only. For everything else I added an external library only when it brought
 something the standard library does not have: the MariaDB driver, the RabbitMQ
@@ -47,8 +47,7 @@ task is done once and then it is no longer needed.
 
 RabbitMQ is built exactly for this. Each message is acknowledged on its own,
 so a task that fails can be retried without blocking the others, and delayed
-retries and dead-letter queues can be built from features it already has. It
-was also already in the Docker Compose file that came with the assignment.
+retries and dead-letter queues can be built from features it already has.
 
 Kafka is built for something else: streams of events that are kept for a long
 time and read, sometimes more than once, by several consumers. Here it would
@@ -58,8 +57,8 @@ be used.
 
 I also considered using the database itself as a queue, with the enricher
 reading pending reviews directly from MariaDB. It is a valid and simpler
-solution, and I would consider it for a small system. I chose RabbitMQ because
-it was provided and because it keeps the two services clearly separated.
+solution, and I would consider it for a small system. I chose RabbitMQ it 
+keeps the two services clearly separated.
 
 ## MariaDB
 
@@ -93,22 +92,6 @@ I save the review itself immediately, and only the book data is added later.
 If the review were also saved in the background, a client asking for it right
 after creating it could get a 404, as if it did not exist.
 
-## 422 for reviews that failed
-
-The assignment defines two answers for 'GET /review/{id}': '202' while the
-review is being processed and '200' with the book data when it is ready. A
-client that follows it keeps polling on '202' and reads the data on '200'. A
-review can also fail, when the book turns out not to exist on Open Library,
-and that case needs an answer of its own.
-
-'200' would break the assignment's rule, since there would be no book data to
-return. A '5xx' code would say that the server had a problem, which is not
-true, and many clients automatically retry on '5xx', so they would keep
-polling forever. I chose '422', the same code the API returns when a review is
-sent for a book that does not exist. The meaning is the same in both cases: the
-book ID is not valid, and retrying will not help. The only difference is
-whether the problem was found immediately or later, in the background.
-
 ## Retrying temporary errors without a limit
 
 If Open Library is down while a review is being processed, the review is
@@ -123,11 +106,41 @@ Completing the review without book data would break the rule that '200'
 comes with the book data.
 
 Retrying forever is also cheaper than it sounds. During an outage, reviews of
-books the service has never seen are rejected, because the book cannot be
+books the service has never seen are refused, because the book cannot be
 checked, and reviews of books it already knows are completed with the stored
 copy. So only the few reviews accepted just before the outage keep waiting,
 their number does not grow, and they complete by themselves once Open Library
 is back.
+
+## Checking a new book later when Open Library is busy
+
+The assignment asks to check the book ID when the review is submitted. When
+Open Library is failing, I cannot, so the review is refused. But often Open
+Library is fine and only my own limits stop the call: too many calls in
+progress, or the rate limit reached. Sending the client away for that felt
+wrong, so in that case I save the review and let the enricher check the book a
+few seconds later. For the same reason the check never waits for a free call:
+a search has no other way to get its answer, so it goes first.
+
+To stop that queue from growing without end, the API counts the new books
+waiting to be checked and, above 1000, answers '503'. The limit has to be in
+the API: RabbitMQ's memory limit would only move the backlog to the outbox
+table. 1000 books are about an hour of work for the enricher.
+
+## A separate queue for books to fetch
+
+Fetching a new book is slow, since Open Library allows one call every two
+seconds, while completing a review of a stored book takes a few milliseconds.
+In one queue, a burst of new books would keep every worker waiting for Open
+Library and hold up all the other reviews; the load tests showed exactly
+that. So the enricher completes reviews from the stored copy in the main
+queue and moves the others to a second queue, read by two goroutines at the
+pace Open Library allows.
+
+I also considered letting the API complete the review itself when the book is
+already stored. It would be faster, but it would skip the asynchronous
+processing the assignment asks for, and the rule on how old a stored copy may
+be would live in both services.
 
 ## JSON columns for authors and subjects
 

@@ -83,13 +83,18 @@ returns an empty list rather than an error.
   checked before calling Open Library.
 - 'score' must be an integer from 1 to 10.
 - 'review' must be between 1 and 5000 characters long once surrounding
-  whitespace is removed. Characters are counted, not bytes, so accented letters count as one.
+  whitespace is removed. Characters are counted, not bytes, so accented
+  letters count as one.
 
 #### FR-06 Check that the book exists
 
 Before accepting a review, the service checks that the book exists on Open
 Library. If the book has already been reviewed before, the local copy is proof
 enough and Open Library is not called again.
+
+If Open Library is only busy at that moment, the review is accepted and the
+book is checked a little later in the background, up to 1000 books waiting.
+If Open Library is failing, the review is refused (FR-15).
 
 #### FR-07 Return a reference straight away
 
@@ -154,7 +159,9 @@ When the service cannot get an answer from Open Library while a client is
 waiting, the response says so: '502' when Open Library returns an error, '504'
 when it does not answer in time, and '503' with a 'Retry-After' header when the
 service is deliberately not calling Open Library for a while (too many failures
-in a row, too many calls already in progress, or the rate limit reached).
+in a row, too many calls already in progress, or the rate limit reached). The
+last two only apply to searches: a review of a new book is accepted instead,
+and the book is checked later (FR-06).
 
 #### FR-16 Unexpected errors
 
@@ -165,10 +172,11 @@ the same request ID, so a reported error can be traced. The request ID is
 taken from the 'X-Request-ID' header when the client sends one, otherwise the
 service generates it, and it is returned in every response.
 
-#### FR-17 Database unavailable
+#### FR-17 Service unavailable
 
 If the database cannot be reached, requests are answered with '503', since
-nothing can be read or saved. The client can retry later.
+nothing can be read or saved. The same happens when the API is already
+handling too many requests at once (NFR-06). The client can retry later.
 
 ## Non-functional requirements
 
@@ -210,11 +218,14 @@ fetched again for each review.
 #### NFR-06 Bounded resource use
 
 The service never uses resources without limit, so a slow Open Library or a
-burst of requests cannot bring it down. At most 10 calls to Open Library can
+burst of requests cannot bring it down. The API handles at most 500 requests
+at once and answers '503' to the others at once. At most 10 calls to Open Library can
 be in progress at once from the API; further requests get an immediate '503'
-instead of piling up. The background worker processes at most 10 reviews at a
-time, and the rest wait in the queue. Each process uses a capped pool of
-database connections. All these limits can be changed in the '.env' file.
+instead of piling up, except new reviews, which are checked later (FR-06).
+The background worker completes at most 10 reviews and fetches at most 2 new
+books at a time, from a queue of their own; the rest wait in the queues. Each
+process uses a capped pool of database connections. All these limits can be changed in
+the '.env' file.
 
 #### NFR-07 Limits for each client
 
@@ -257,6 +268,16 @@ when it cannot do its job: the API needs the database but not the message
 broker (without the broker it still serves requests, and the endpoint
 reports it as degraded), while the background worker needs both.
 
+#### NFR-13 Capacity
+
+The assignment sets no target, so I measured what the service takes with the
+limits in '.env' (one CPU each for the API, MariaDB and RabbitMQ, half a CPU
+for the background worker): about 1600 requests per second of mixed traffic,
+4000 reads per second, or 500 new reviews per second, with 99% of the answers
+well under half a second. Above that it answers '503' to the extra requests
+instead of falling over. Searches and new books are limited by Open Library,
+not by the service. The measurements are in docs/test_results.md.
+
 ## Known limitations
 
 - Open Library's data is maintained by volunteers and can be incomplete or
@@ -264,6 +285,13 @@ reports it as degraded), while the background worker needs both.
 - Without a contact in the 'User-Agent', calls to Open Library are limited to
   one per second in total. Enriching a new book takes a few seconds, and a
   burst of new books is processed slowly.
+- For the same reason, the whole service can make only about one search every
+  two seconds on Open Library. Searches beyond that get '503' with
+  'Retry-After'.
+- When Open Library is busy, a review of a new book is accepted before the
+  book is checked. If the ID turns out to be wrong, the client finds out a
+  little later: the review fails, and 'GET /review/{id}' answers '422',
+  instead of 'POST /review' refusing it at once.
 - A book removed from Open Library is noticed only when someone reviews it
   again after its local copy has expired.
 - If a background task fails because of a bug, its message is kept aside in a
@@ -302,6 +330,8 @@ Data freshness and Open Library usage:
   their data is already fresh when a new review arrives.
 - Configuring a contact in the 'User-Agent'. Open Library then allows three
   requests per second instead of one.
+- A cache of the most frequent searches, kept for a few minutes, so that the
+  same search made by many clients calls Open Library only once.
 
 Reliability and operations:
 

@@ -7,14 +7,17 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"book-review-api/internal/review"
 )
 
 type fakeStore struct {
-	knownBooks map[string]bool
-	reviews    map[uuid.UUID]review.Review
-	err        error
+	knownBooks   map[string]bool
+	pendingBooks int
+	reviews      map[uuid.UUID]review.Review
+	err          error
 }
 
 func newFakeStore() *fakeStore {
@@ -23,6 +26,10 @@ func newFakeStore() *fakeStore {
 
 func (f *fakeStore) BookIsKnown(_ context.Context, workID string) (bool, error) {
 	return f.knownBooks[workID], f.err
+}
+
+func (f *fakeStore) PendingBooks(context.Context) (int, error) {
+	return f.pendingBooks, f.err
 }
 
 func (f *fakeStore) CreateReview(_ context.Context, r review.Review) error {
@@ -62,6 +69,8 @@ func (f *fakeStore) DeleteReview(_ context.Context, id uuid.UUID) error {
 	return nil
 }
 
+const maxPending = 10
+
 type fakeBooks struct {
 	exists bool
 	err    error
@@ -77,123 +86,150 @@ func TestCreateWithAKnownBookDoesNotCallOpenLibrary(t *testing.T) {
 	store := newFakeStore()
 	store.knownBooks["OL262421W"] = true
 	books := &fakeBooks{}
-	svc := New(store, books)
+	svc := New(store, books, maxPending)
 
 	r, err := svc.Create(context.Background(), "OL262421W", "  Great stories \n", 9)
-	if err != nil {
-		t.Fatalf("Create: %v", err)
-	}
-	if books.calls != 0 {
-		t.Errorf("Open Library was called %d times, want 0", books.calls)
-	}
-	if r.Status != review.StatusProcessing || r.Text != "Great stories" || r.ID.Version() != 7 {
-		t.Errorf("unexpected review: %+v", r)
-	}
-	if _, saved := store.reviews[r.ID]; !saved {
-		t.Error("review was not saved")
-	}
+	require.NoError(t, err)
+	assert.Equal(t, 0, books.calls, "Open Library calls")
+	assert.Equal(t, review.StatusProcessing, r.Status)
+	assert.Equal(t, "Great stories", r.Text)
+	assert.Equal(t, uuid.Version(7), r.ID.Version())
+	assert.Contains(t, store.reviews, r.ID, "the review must be saved")
 }
 
 func TestCreateWithANewBookChecksOpenLibrary(t *testing.T) {
 	store := newFakeStore()
 	books := &fakeBooks{exists: true}
-	svc := New(store, books)
+	svc := New(store, books, maxPending)
 
-	if _, err := svc.Create(context.Background(), "OL262421W", "Great", 9); err != nil {
-		t.Fatalf("Create: %v", err)
-	}
-	if books.calls != 1 {
-		t.Errorf("Open Library was called %d times, want 1", books.calls)
-	}
+	_, err := svc.Create(context.Background(), "OL262421W", "Great", 9)
+	require.NoError(t, err)
+	assert.Equal(t, 1, books.calls, "Open Library calls")
 }
 
 func TestCreateRejectsABookThatDoesNotExist(t *testing.T) {
 	store := newFakeStore()
-	svc := New(store, &fakeBooks{exists: false})
+	svc := New(store, &fakeBooks{exists: false}, maxPending)
 
 	_, err := svc.Create(context.Background(), "OL1W", "Great", 9)
-	var validationErr *review.ValidationError
-	if !errors.As(err, &validationErr) || validationErr.Fields[0].Field != "id" {
-		t.Fatalf("want a validation error on id, got %v", err)
-	}
-	if len(store.reviews) != 0 {
-		t.Error("a review for a missing book was saved")
-	}
+	assertInvalidFields(t, err, "id")
+	assert.Empty(t, store.reviews, "a review for a missing book must not be saved")
 }
 
 func TestCreateValidatesBeforeCallingAnything(t *testing.T) {
 	store := newFakeStore()
 	books := &fakeBooks{exists: true}
-	svc := New(store, books)
+	svc := New(store, books, maxPending)
 
 	_, err := svc.Create(context.Background(), "OL7353617M", "   ", 0)
-	var validationErr *review.ValidationError
-	if !errors.As(err, &validationErr) || len(validationErr.Fields) != 3 {
-		t.Fatalf("want three invalid fields, got %v", err)
-	}
-	if books.calls != 0 {
-		t.Error("Open Library was called for an invalid request")
-	}
+	assertInvalidFields(t, err, "id", "review", "score")
+	assert.Equal(t, 0, books.calls, "Open Library must not be called for an invalid request")
 }
 
-func TestCreatePassesOnOpenLibraryErrors(t *testing.T) {
+// busy is an error meaning Open Library works but cannot be asked right now.
+type busy struct{}
+
+func (busy) Error() string { return "open library busy" }
+func (busy) IsBusy() bool  { return true }
+
+func TestCreateAcceptsANewBookWhenOpenLibraryIsBusy(t *testing.T) {
+	store := newFakeStore()
+	store.pendingBooks = maxPending - 1
+	svc := New(store, &fakeBooks{err: busy{}}, maxPending)
+
+	r, err := svc.Create(context.Background(), "OL1W", "Great", 9)
+	require.NoError(t, err)
+	assert.Equal(t, review.StatusProcessing, r.Status)
+	assert.Contains(t, store.reviews, r.ID, "the enricher checks the book later")
+}
+
+func TestCreateRefusesANewBookWhenTooManyAreWaiting(t *testing.T) {
+	store := newFakeStore()
+	store.pendingBooks = maxPending
+	svc := New(store, &fakeBooks{err: busy{}}, maxPending)
+
+	_, err := svc.Create(context.Background(), "OL1W", "Great", 9)
+	assert.ErrorIs(t, err, ErrTooManyPendingBooks)
+	assert.Empty(t, store.reviews)
+}
+
+func TestCreateRefusesANewBookWhenOpenLibraryIsFailing(t *testing.T) {
 	openLibraryDown := errors.New("open library down")
 	store := newFakeStore()
-	svc := New(store, &fakeBooks{err: openLibraryDown})
+	svc := New(store, &fakeBooks{err: openLibraryDown}, maxPending)
 
-	if _, err := svc.Create(context.Background(), "OL1W", "Great", 9); !errors.Is(err, openLibraryDown) {
-		t.Errorf("want the Open Library error, got %v", err)
-	}
-	if len(store.reviews) != 0 {
-		t.Error("review saved although the book could not be checked")
-	}
+	_, err := svc.Create(context.Background(), "OL1W", "Great", 9)
+	assert.ErrorIs(t, err, openLibraryDown)
+	assert.Empty(t, store.reviews, "a book that cannot be checked must not be saved")
+}
+
+func TestCreateIgnoresTheCapWhenOpenLibraryAnswers(t *testing.T) {
+	store := newFakeStore()
+	store.pendingBooks = maxPending
+	svc := New(store, &fakeBooks{exists: true}, maxPending)
+
+	_, err := svc.Create(context.Background(), "OL1W", "Great", 9)
+	require.NoError(t, err)
+	assert.Len(t, store.reviews, 1)
+}
+
+func TestCreateSavesNothingWhenTheClientHasGone(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	store := newFakeStore()
+	svc := New(store, &fakeBooks{err: busy{}}, maxPending)
+
+	_, err := svc.Create(ctx, "OL1W", "Great", 9)
+	assert.ErrorIs(t, err, busy{})
+	assert.Empty(t, store.reviews)
 }
 
 func TestUpdate(t *testing.T) {
 	store := newFakeStore()
-	svc := New(store, &fakeBooks{})
+	svc := New(store, &fakeBooks{}, maxPending)
 	created := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
 	id := uuid.Must(uuid.NewV7())
 	store.reviews[id] = review.Review{ID: id, BookID: "OL1W", Text: "Good", Score: 6, Status: review.StatusProcessing, UpdatedAt: created}
 	svc.now = func() time.Time { return created.Add(time.Hour) }
 
 	got, err := svc.Update(context.Background(), id, "OL1W", " Better ", 8)
-	if err != nil {
-		t.Fatalf("Update: %v", err)
-	}
-	if got.Text != "Better" || got.Score != 8 || !got.UpdatedAt.Equal(created.Add(time.Hour)) || got.Status != review.StatusProcessing {
-		t.Errorf("after update: %+v", got)
-	}
+	require.NoError(t, err)
+	assert.Equal(t, "Better", got.Text)
+	assert.Equal(t, 8, got.Score)
+	assert.Equal(t, created.Add(time.Hour), got.UpdatedAt)
+	assert.Equal(t, review.StatusProcessing, got.Status)
 
-	if _, err := svc.Update(context.Background(), id, "", "Without the book ID", 8); err != nil {
-		t.Errorf("the book ID is optional in an update, got %v", err)
-	}
+	_, err = svc.Update(context.Background(), id, "", "Without the book ID", 8)
+	assert.NoError(t, err, "the book ID is optional in an update")
 
 	_, err = svc.Update(context.Background(), id, "OL2W", "Other book", 8)
-	var validationErr *review.ValidationError
-	if !errors.As(err, &validationErr) || validationErr.Fields[0].Field != "id" {
-		t.Errorf("changing the book: want a validation error on id, got %v", err)
-	}
+	assertInvalidFields(t, err, "id")
 
-	if _, err := svc.Update(context.Background(), uuid.Must(uuid.NewV7()), "", "x", 5); !errors.Is(err, review.ErrNotFound) {
-		t.Errorf("unknown review: want ErrNotFound, got %v", err)
-	}
+	_, err = svc.Update(context.Background(), uuid.Must(uuid.NewV7()), "", "x", 5)
+	assert.ErrorIs(t, err, review.ErrNotFound)
 
-	if _, err := svc.Update(context.Background(), id, "", "", 11); !errors.As(err, &validationErr) || len(validationErr.Fields) != 2 {
-		t.Errorf("invalid content: want two invalid fields, got %v", err)
-	}
+	_, err = svc.Update(context.Background(), id, "", "", 11)
+	assertInvalidFields(t, err, "review", "score")
 }
 
 func TestDelete(t *testing.T) {
 	store := newFakeStore()
-	svc := New(store, &fakeBooks{})
+	svc := New(store, &fakeBooks{}, maxPending)
 	id := uuid.Must(uuid.NewV7())
 	store.reviews[id] = review.Review{ID: id}
 
-	if err := svc.Delete(context.Background(), id); err != nil {
-		t.Fatalf("Delete: %v", err)
+	require.NoError(t, svc.Delete(context.Background(), id))
+	assert.ErrorIs(t, svc.Delete(context.Background(), id), review.ErrNotFound, "second delete")
+}
+
+// assertInvalidFields checks that err is a validation error naming exactly these fields.
+func assertInvalidFields(t *testing.T, err error, want ...string) {
+	t.Helper()
+	var validationErr *review.ValidationError
+	require.ErrorAs(t, err, &validationErr)
+	var got []string
+	for _, f := range validationErr.Fields {
+		got = append(got, f.Field)
 	}
-	if err := svc.Delete(context.Background(), id); !errors.Is(err, review.ErrNotFound) {
-		t.Errorf("second delete: want ErrNotFound, got %v", err)
-	}
+	assert.Equal(t, want, got)
 }

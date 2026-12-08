@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
-	"strings"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	amqp "github.com/rabbitmq/amqp091-go"
+	"github.com/stretchr/testify/assert"
 
 	"book-review-enricher/internal/enrichment"
 )
@@ -59,7 +61,7 @@ type fixture struct {
 func newFixture() *fixture {
 	f := &fixture{enricher: &fakeEnricher{}}
 	f.handler = &handler{
-		enricher: f.enricher,
+		enrich: f.enricher.Enrich,
 		publish: func(_ context.Context, key string, msg amqp.Publishing) error {
 			if f.publishErr != nil {
 				return f.publishErr
@@ -91,12 +93,11 @@ func TestSuccessIsAcknowledged(t *testing.T) {
 	f := newFixture()
 	d, acker := delivery(validBody, nil)
 	f.handler.handle(context.Background(), d)
-	if acker.outcome != "ack" {
-		t.Errorf("outcome %q, want ack", acker.outcome)
-	}
-	if f.enricher.got.WorkID != "OL262421W" || f.enricher.got.ReviewID.String() != "0193a1b2-7c3d-7e4f-8a5b-6c7d8e9f0a1b" {
-		t.Errorf("task %+v", f.enricher.got)
-	}
+	assert.Equal(t, "ack", acker.outcome)
+	assert.Equal(t, enrichment.Task{
+		ReviewID: uuid.MustParse("0193a1b2-7c3d-7e4f-8a5b-6c7d8e9f0a1b"),
+		WorkID:   "OL262421W",
+	}, f.enricher.got)
 }
 
 func TestTemporaryErrorGoesToTheRightWaitQueue(t *testing.T) {
@@ -114,28 +115,55 @@ func TestTemporaryErrorGoesToTheRightWaitQueue(t *testing.T) {
 		{amqp.Table{"x-attempt": int32(-3)}, "enrich-review.retry.30s", 2},
 	}
 	for _, tt := range tests {
-		f := newFixture()
-		f.enricher.err = errors.New("open library did not answer in time")
-		d, acker := delivery(validBody, tt.headers)
+		t.Run(fmt.Sprint(tt.headers), func(t *testing.T) {
+			f := newFixture()
+			f.enricher.err = errors.New("open library did not answer in time")
+			d, acker := delivery(validBody, tt.headers)
 
-		f.handler.handle(context.Background(), d)
+			f.handler.handle(context.Background(), d)
 
-		if len(f.published) != 1 {
-			t.Fatalf("headers %v: %d copies published, want 1", tt.headers, len(f.published))
-		}
-		p := f.published[0]
-		if p.routingKey != tt.wantQueue || p.msg.Headers["x-attempt"] != tt.wantAttempt {
-			t.Errorf("headers %v: sent to %s with attempt %v, want %s and %d",
-				tt.headers, p.routingKey, p.msg.Headers["x-attempt"], tt.wantQueue, tt.wantAttempt)
-		}
-		if string(p.msg.Body) != validBody || p.msg.Type != "EnrichReview" || p.msg.MessageId != "42" ||
-			p.msg.DeliveryMode != amqp.Persistent || !p.msg.Timestamp.Equal(d.Timestamp) {
-			t.Errorf("the copy must keep body and properties: %+v", p.msg)
-		}
-		if acker.outcome != "ack" {
-			t.Errorf("original %q, want ack once the copy is confirmed", acker.outcome)
-		}
+			// One copy, with the same body and properties and the next attempt number.
+			assert.Equal(t, []published{{tt.wantQueue, amqp.Publishing{
+				Headers:      amqp.Table{"x-attempt": tt.wantAttempt},
+				ContentType:  "application/json",
+				DeliveryMode: amqp.Persistent,
+				MessageId:    "42",
+				Timestamp:    d.Timestamp,
+				Type:         "EnrichReview",
+				Body:         []byte(validBody),
+			}}}, f.published)
+			assert.Equal(t, "ack", acker.outcome, "the original is acknowledged once the copy is confirmed")
+		})
 	}
+}
+
+func TestTaskThatNeedsOpenLibraryGoesToTheFetchQueue(t *testing.T) {
+	f := newFixture()
+	f.enricher.err = enrichment.ErrNeedsFetch
+	d, acker := delivery(validBody, amqp.Table{"x-attempt": int32(3)})
+
+	f.handler.handle(context.Background(), d)
+
+	// Moving to the fetch queue is not a failed attempt: the number stays the same.
+	assert.Equal(t, []published{{"enrich-review.fetch", amqp.Publishing{
+		Headers:      amqp.Table{"x-attempt": int32(3)},
+		ContentType:  "application/json",
+		DeliveryMode: amqp.Persistent,
+		MessageId:    "42",
+		Timestamp:    d.Timestamp,
+		Type:         "EnrichReview",
+		Body:         []byte(validBody),
+	}}}, f.published)
+	assert.Equal(t, "ack", acker.outcome, "the original is acknowledged once the copy is confirmed")
+}
+
+func TestTaskIsKeptWhenItCannotMoveToTheFetchQueue(t *testing.T) {
+	f := newFixture()
+	f.enricher.err = enrichment.ErrNeedsFetch
+	f.publishErr = errors.New("channel closed")
+	d, acker := delivery(validBody, nil)
+	f.handler.handle(context.Background(), d)
+	assert.Equal(t, "requeue", acker.outcome, "the message must not be lost")
 }
 
 func TestOriginalIsKeptWhenTheRetryCannotBeSent(t *testing.T) {
@@ -144,9 +172,7 @@ func TestOriginalIsKeptWhenTheRetryCannotBeSent(t *testing.T) {
 	f.publishErr = errors.New("channel closed")
 	d, acker := delivery(validBody, nil)
 	f.handler.handle(context.Background(), d)
-	if acker.outcome != "requeue" {
-		t.Errorf("outcome %q, want requeue: the message must not be lost", acker.outcome)
-	}
+	assert.Equal(t, "requeue", acker.outcome, "the message must not be lost")
 }
 
 func TestShutdownGivesTheMessageBack(t *testing.T) {
@@ -156,9 +182,8 @@ func TestShutdownGivesTheMessageBack(t *testing.T) {
 	f.enricher.err = context.Canceled
 	d, acker := delivery(validBody, nil)
 	f.handler.handle(ctx, d)
-	if acker.outcome != "requeue" || len(f.published) != 0 {
-		t.Errorf("outcome %q, %d copies: want requeue and no retry", acker.outcome, len(f.published))
-	}
+	assert.Equal(t, "requeue", acker.outcome)
+	assert.Empty(t, f.published, "no retry")
 }
 
 func TestBadMessagesGoToTheDeadLetterQueue(t *testing.T) {
@@ -180,12 +205,8 @@ func TestBadMessagesGoToTheDeadLetterQueue(t *testing.T) {
 			d, acker := delivery(tt.body, nil)
 			d.Type = tt.msgType
 			f.handler.handle(context.Background(), d)
-			if acker.outcome != "dead-letter" {
-				t.Errorf("outcome %q, want dead-letter", acker.outcome)
-			}
-			if f.enricher.got.WorkID != "" {
-				t.Error("a bad message must not reach the enrichment")
-			}
+			assert.Equal(t, "dead-letter", acker.outcome)
+			assert.Equal(t, enrichment.Task{}, f.enricher.got, "a bad message must not reach the enrichment")
 		})
 	}
 }
@@ -195,10 +216,6 @@ func TestPanicGoesToTheDeadLetterQueue(t *testing.T) {
 	f.enricher.panic = true
 	d, acker := delivery(validBody, nil)
 	f.handler.handle(context.Background(), d)
-	if acker.outcome != "dead-letter" {
-		t.Errorf("outcome %q, want dead-letter", acker.outcome)
-	}
-	if !strings.Contains(f.logs.String(), "stack=") {
-		t.Error("the stack trace must be logged")
-	}
+	assert.Equal(t, "dead-letter", acker.outcome)
+	assert.Contains(t, f.logs.String(), "stack=", "the stack trace must be logged")
 }

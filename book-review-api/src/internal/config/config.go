@@ -15,11 +15,14 @@ import (
 )
 
 type Config struct {
-	HTTPAddr    string
-	DB          storage.Config
-	OpenLibrary openlibrary.Config
-	RabbitMQURL string
-	Relay       RelayConfig
+	HTTPAddr        string
+	DB              storage.Config
+	OpenLibrary     openlibrary.Config
+	RabbitMQURL     string
+	Relay           RelayConfig
+	MaxPendingBooks int
+	// MaxRequestsInProgress caps the requests handled at once; the others get 503.
+	MaxRequestsInProgress int
 }
 
 type RelayConfig struct {
@@ -58,6 +61,8 @@ func Load() (Config, error) {
 			Interval:  r.duration("RELAY_INTERVAL", 500*time.Millisecond),
 			BatchSize: r.int("RELAY_BATCH_SIZE", 100),
 		},
+		MaxPendingBooks:       r.int("MAX_PENDING_BOOKS", 1000),
+		MaxRequestsInProgress: r.int("MAX_REQUESTS_IN_PROGRESS", 500),
 	}
 	return cfg, r.err
 }

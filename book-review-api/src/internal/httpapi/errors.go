@@ -11,10 +11,15 @@ import (
 
 	"book-review-api/internal/openlibrary"
 	"book-review-api/internal/review"
+	"book-review-api/internal/service"
 	"book-review-api/internal/storage"
 )
 
 const maxBodyBytes = 64 << 10
+
+// pendingBooksRetryAfter is how long a client should wait when too many new books
+// are waiting for Open Library: the enricher checks a few of them per minute.
+const pendingBooksRetryAfter = "60"
 
 // problem is an error response in the RFC 9457 format.
 type problem struct {
@@ -54,6 +59,10 @@ func (h *handler) respondError(c *gin.Context, err error) {
 		writeProblem(c, p)
 	case errors.Is(err, review.ErrNotFound):
 		writeProblem(c, problem{Status: http.StatusNotFound, Detail: "There is no review with this ID."})
+	case errors.Is(err, service.ErrTooManyPendingBooks):
+		h.requestLogger(c).Warn("review refused: too many books waiting for open library")
+		c.Header("Retry-After", pendingBooksRetryAfter)
+		writeProblem(c, problem{Status: http.StatusServiceUnavailable, Detail: "Too many reviews of new books are waiting for Open Library. Try again later."})
 	case errors.As(err, &unavailable):
 		c.Header("Retry-After", strconv.Itoa(int(math.Ceil(unavailable.RetryAfter.Seconds()))))
 		writeProblem(c, problem{Status: http.StatusServiceUnavailable, Detail: "Open Library cannot be called right now. Try again later."})

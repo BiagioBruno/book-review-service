@@ -3,6 +3,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"time"
 
@@ -11,8 +12,13 @@ import (
 	"book-review-api/internal/review"
 )
 
+// ErrTooManyPendingBooks means too many new books are waiting for Open Library,
+// so a review of one more cannot be accepted now.
+var ErrTooManyPendingBooks = errors.New("too many books waiting for open library")
+
 type ReviewStore interface {
 	BookIsKnown(ctx context.Context, workID string) (bool, error)
+	PendingBooks(ctx context.Context) (int, error)
 	CreateReview(ctx context.Context, r review.Review) error
 	GetReview(ctx context.Context, id uuid.UUID) (review.Review, error)
 	UpdateReview(ctx context.Context, id uuid.UUID, text string, score int, updatedAt time.Time) error
@@ -23,14 +29,23 @@ type BookChecker interface {
 	WorkExists(ctx context.Context, workID string) (bool, error)
 }
 
-type Service struct {
-	store ReviewStore
-	books BookChecker
-	now   func() time.Time
+// busyError is an error of the BookChecker meaning that Open Library works but
+// cannot be asked right now, so the check can be left to the enricher.
+type busyError interface {
+	IsBusy() bool
 }
 
-func New(store ReviewStore, books BookChecker) *Service {
-	return &Service{store: store, books: books, now: time.Now}
+type Service struct {
+	store           ReviewStore
+	books           BookChecker
+	maxPendingBooks int
+	now             func() time.Time
+}
+
+// New builds the service. maxPendingBooks caps the new books that may wait to be
+// checked by the enricher because Open Library was busy when their review arrived.
+func New(store ReviewStore, books BookChecker, maxPendingBooks int) *Service {
+	return &Service{store: store, books: books, maxPendingBooks: maxPendingBooks, now: time.Now}
 }
 
 // Create validates and saves a new review. The book data is added later by the enricher.
@@ -63,18 +78,42 @@ func (s *Service) Create(ctx context.Context, bookID, text string, score int) (r
 	return r, nil
 }
 
-// checkBookExists asks Open Library only for books not already stored.
+// checkBookExists asks Open Library only for books not already stored. When
+// Open Library works but is too busy to be asked now, the review is accepted
+// and the enricher checks the book later, unless too many books are already
+// waiting. When Open Library is failing, the book cannot be checked: the error
+// is returned and nothing is saved.
 func (s *Service) checkBookExists(ctx context.Context, bookID string) error {
 	known, err := s.store.BookIsKnown(ctx, bookID)
 	if err != nil || known {
 		return err
 	}
 	exists, err := s.books.WorkExists(ctx, bookID)
+	switch {
+	case err != nil && ctx.Err() == nil && isBusy(err):
+		return s.checkLater(ctx)
+	case err != nil:
+		return err
+	case !exists:
+		return review.NewValidationError("id", "no Open Library work with this ID")
+	}
+	return nil
+}
+
+func isBusy(err error) bool {
+	var busy busyError
+	return errors.As(err, &busy) && busy.IsBusy()
+}
+
+// checkLater allows one more pending book while there are fewer than the cap.
+// Two requests at the same moment can both pass: the cap is a limit, not an exact count.
+func (s *Service) checkLater(ctx context.Context) error {
+	pending, err := s.store.PendingBooks(ctx)
 	if err != nil {
 		return err
 	}
-	if !exists {
-		return review.NewValidationError("id", "no Open Library work with this ID")
+	if pending >= s.maxPendingBooks {
+		return ErrTooManyPendingBooks
 	}
 	return nil
 }

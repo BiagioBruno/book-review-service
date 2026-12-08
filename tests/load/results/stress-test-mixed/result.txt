@@ -1,0 +1,51 @@
+Load test: stress-test-mixed
+Result: PASSED
+
+Steps of 800 1200 1600 2000 2400 requests per second, 120 seconds each, after 30 seconds of warm-up;
+from 17:49 to 18:00 UTC, 963000 requests.
+
+Checks:
+  ok      reviews were completed (86732)
+  ok      no review of a stored book left in processing and no message left in the outbox (0, 0)
+  ok      no message in the dead-letter queue (0)
+  ok      no container restarted or killed for lack of memory
+
+A step passes with at least 95% of the rate asked, p99 within 500 ms, unexpected answers
+within 1%, every container of the service within 80% of its CPU limit, and a
+backlog within 2000: reviews in the outbox or in the main queue at the end of the step.
+The p99 leaves out searches and new books, which wait for Open Library; 503 is their expected answer
+when Open Library cannot be called, and the 503 column shows its share of all requests.
+  step  asked    got  p99 ms  errors    503 backlog   busiest container (CPU)    most throttled             result
+     1    800    797       3    0.0%   5.0%      64   mariadb 28%                rabbitmq 13.1%             ok
+     2   1200   1198      16    0.0%   6.0%      48   mariadb 35%                rabbitmq 13.8%             ok
+     3   1600   1598      66    0.0%   5.9%      54   mariadb 49%                rabbitmq 14.0%             ok
+     4   2000   1999     825    0.6%   6.6%    4519   mariadb 94%                mariadb 86.0%              failed: p99, CPU of mariadb, backlog
+     5   2400   2408     436    0.9%   6.9%     258   mariadb 78%                mariadb 28.2%              ok
+
+Capacity: 1600 requests per second, the last step that met every criterion.
+The first step that failed asked for 2000 requests per second: p99, CPU of mariadb, backlog.
+
+Answer times in milliseconds, for each kind of request:
+                                count  errors     mean      95%      99%      max
+  PUT /review/{id}              48309     218       81      796     1238     2991
+  GET /review/{id}             769571    3358       28      546      855     2211
+  POST /review                  86971     421       62      274      709     2315
+  GET /book/search              48523       0       18        1        4     2918
+  POST /review new book          9626       0       68      413      819     2107
+  all requests                 963000    3997       33      680     1068     2991
+
+Reviews when all the work was done (0 seconds after the end of the load):
+  completed 86732, failed 0, still processing 0
+  977 reviews of 977 new books still waiting for Open Library, which allows one call every two seconds
+  messages left in the outbox 0, messages in the dead-letter queue 0
+
+Memory and CPU of each container:
+                         memory (MiB)                          CPU (CPUs)
+                         first 5m  last 5m  highest    limit    average  highest    limit  throttled
+  nginx                         8        8        9       32       0.00     0.02     0.50       0.0%
+  book-review-enricher         12       13       18       64       0.09     0.42     0.50       0.1%
+  book-review-api              13       42       59       64       0.35     0.71     1.00       0.0%
+  wiremock                    152      161      166      512       0.02     0.08     1.00       0.0%
+  rabbitmq                    211      224      341     1024       0.23     1.00     1.00      13.8%
+  mariadb                     181      197      204      384       0.47     1.02     1.00      19.2%
+  jmeter                      304      539      643     1024       0.42     1.23     2.50       0.1%

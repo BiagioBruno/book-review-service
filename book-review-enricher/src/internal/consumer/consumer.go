@@ -1,5 +1,8 @@
 // Package consumer receives enrichment tasks from RabbitMQ and hands them to
-// the enrichment logic, a few at a time.
+// the enrichment logic, a few at a time. Tasks start in the main queue, where
+// the reviews of stored books are completed at once. A task whose book must be
+// fetched from Open Library moves to the fetch queue, which a few workers
+// empty at the pace Open Library allows, so it never holds up the others.
 package consumer
 
 import (
@@ -12,11 +15,14 @@ import (
 	"time"
 
 	amqp "github.com/rabbitmq/amqp091-go"
+
+	"book-review-enricher/internal/enrichment"
 )
 
 const (
 	exchange        = "book-review"
 	queue           = "enrich-review"
+	fetchQueue      = "enrich-review.fetch"
 	deadLetterQueue = "enrich-review.dlq"
 	consumerTag     = "book-review-enricher"
 	connectTimeout  = 3 * time.Second
@@ -27,8 +33,11 @@ const (
 var errUnroutable = errors.New("no queue accepted the message")
 
 type Config struct {
-	URL         string
-	Concurrency int
+	URL string
+	// Concurrency is the number of workers on the main queue, FetchConcurrency
+	// on the fetch queue.
+	Concurrency      int
+	FetchConcurrency int
 	// ShutdownGrace is how long tasks in progress may take to finish on shutdown.
 	ShutdownGrace time.Duration
 }
@@ -92,15 +101,11 @@ func (c *Consumer) consume(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	ch, err := conn.Channel()
+	tasks, err := subscribe(conn, queue, c.cfg.Concurrency)
 	if err != nil {
 		return err
 	}
-	// RabbitMQ sends at most one unacknowledged message per worker.
-	if err := ch.Qos(c.cfg.Concurrency, 0, false); err != nil {
-		return err
-	}
-	deliveries, err := ch.Consume(queue, consumerTag, false, false, false, false, nil)
+	fetches, err := subscribe(conn, fetchQueue, c.cfg.FetchConcurrency)
 	if err != nil {
 		return err
 	}
@@ -111,26 +116,31 @@ func (c *Consumer) consume(ctx context.Context) error {
 		c.logger.Info("consuming from rabbitmq again")
 		c.failing = false
 	} else {
-		c.logger.Info("consuming from rabbitmq", "queue", queue, "concurrency", c.cfg.Concurrency)
+		c.logger.Info("consuming from rabbitmq", "concurrency", c.cfg.Concurrency, "fetch_concurrency", c.cfg.FetchConcurrency)
 	}
 
 	// Tasks in progress are not stopped by shutdown at once: they get a grace period.
 	workCtx, stopWork := context.WithCancel(context.WithoutCancel(ctx))
 	defer stopWork()
-	h := &handler{enricher: c.enricher, publish: publisher.publish, logger: c.logger}
 	var workers sync.WaitGroup
-	for range c.cfg.Concurrency {
-		workers.Go(func() {
-			for d := range deliveries {
-				h.handle(workCtx, d)
-			}
-		})
+	start := func(deliveries <-chan amqp.Delivery, count int, enrich func(context.Context, enrichment.Task) error) {
+		h := &handler{enrich: enrich, publish: publisher.publish, logger: c.logger}
+		for range count {
+			workers.Go(func() {
+				for d := range deliveries {
+					h.handle(workCtx, d)
+				}
+			})
+		}
 	}
+	start(tasks.deliveries, c.cfg.Concurrency, c.enricher.EnrichFromCopy)
+	start(fetches.deliveries, c.cfg.FetchConcurrency, c.enricher.Enrich)
 
 	select {
 	case <-ctx.Done():
 		// No new tasks; the ones received are finished, or given back if they take too long.
-		_ = ch.Cancel(consumerTag, false)
+		_ = tasks.ch.Cancel(consumerTag, false)
+		_ = fetches.ch.Cancel(consumerTag, false)
 		done := make(chan struct{})
 		go func() {
 			workers.Wait()
@@ -152,6 +162,28 @@ func (c *Consumer) consume(ctx context.Context) error {
 	}
 }
 
+type subscription struct {
+	ch         *amqp.Channel
+	deliveries <-chan amqp.Delivery
+}
+
+// subscribe consumes a queue on its own channel, with at most one
+// unacknowledged message per worker.
+func subscribe(conn *amqp.Connection, name string, workers int) (subscription, error) {
+	ch, err := conn.Channel()
+	if err != nil {
+		return subscription{}, err
+	}
+	if err := ch.Qos(workers, 0, false); err != nil {
+		return subscription{}, err
+	}
+	deliveries, err := ch.Consume(name, consumerTag, false, false, false, false, nil)
+	if err != nil {
+		return subscription{}, err
+	}
+	return subscription{ch: ch, deliveries: deliveries}, nil
+}
+
 // checkTopology makes sure every queue the enricher uses exists. RabbitMQ
 // creates them from rabbitmq/queues.json; a missing one is a deployment error.
 func checkTopology(conn *amqp.Connection) error {
@@ -160,7 +192,7 @@ func checkTopology(conn *amqp.Connection) error {
 		return err
 	}
 	defer ch.Close()
-	names := []string{queue, deadLetterQueue}
+	names := []string{queue, fetchQueue, deadLetterQueue}
 	for _, w := range waitQueues {
 		names = append(names, w.name)
 	}

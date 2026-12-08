@@ -15,6 +15,8 @@ import (
 	"time"
 
 	amqp "github.com/rabbitmq/amqp091-go"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/modules/rabbitmq"
 
@@ -62,6 +64,14 @@ type scriptedEnricher struct {
 	done []string
 }
 
+// EnrichFromCopy sends OL4W, a book not stored yet, to the fetch queue.
+func (s *scriptedEnricher) EnrichFromCopy(ctx context.Context, task enrichment.Task) error {
+	if task.WorkID == "OL4W" {
+		return enrichment.ErrNeedsFetch
+	}
+	return s.Enrich(ctx, task)
+}
+
 func (s *scriptedEnricher) Enrich(ctx context.Context, task enrichment.Task) error {
 	switch task.WorkID {
 	case "OL2W":
@@ -88,17 +98,16 @@ func (s *scriptedEnricher) completed() []string {
 func send(t *testing.T, msgType, workID string) {
 	t.Helper()
 	body := fmt.Sprintf(`{"review_id": "0193a1b2-7c3d-7e4f-8a5b-6c7d8e9f0a1b", "openlibrary_work_id": %q}`, workID)
-	if err := admin.PublishWithContext(context.Background(), "book-review", "enrich-review", true, false, amqp.Publishing{
+	err := admin.PublishWithContext(context.Background(), "book-review", "enrich-review", true, false, amqp.Publishing{
 		Type: msgType, MessageId: workID, ContentType: "application/json", DeliveryMode: amqp.Persistent,
 		Timestamp: time.Now(), Body: []byte(body),
-	}); err != nil {
-		t.Fatal(err)
-	}
+	})
+	require.NoError(t, err)
 }
 
 func startConsumer(t *testing.T, enricher Enricher, grace time.Duration) (*Consumer, context.CancelFunc, chan struct{}) {
 	t.Helper()
-	c := New(Config{URL: rabbitURL, Concurrency: 3, ShutdownGrace: grace}, enricher, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	c := New(Config{URL: rabbitURL, Concurrency: 3, FetchConcurrency: 1, ShutdownGrace: grace}, enricher, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	ctx, cancel := context.WithCancel(context.Background())
 	stopped := make(chan struct{})
 	go func() {
@@ -126,9 +135,7 @@ func take(t *testing.T, queue string) []amqp.Delivery {
 	var got []amqp.Delivery
 	for {
 		d, ok, err := admin.Get(queue, true)
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		if !ok {
 			return got
 		}
@@ -152,14 +159,25 @@ func TestEachOutcomeEndsInTheRightQueue(t *testing.T) {
 		return len(waiting) == 1 && len(dead) == 2 && len(enricher.completed()) == 1
 	}, "messages routed")
 
-	if waiting[0].MessageId != "OL2W" || waiting[0].Headers["x-attempt"] != int32(2) {
-		t.Errorf("wait queue holds %s with attempt %v, want OL2W with attempt 2", waiting[0].MessageId, waiting[0].Headers["x-attempt"])
-	}
+	assert.Equal(t, "OL2W", waiting[0].MessageId, "message in the wait queue")
+	assert.Equal(t, int32(2), waiting[0].Headers["x-attempt"])
 	cancel()
 	<-stopped
-	if left := take(t, "enrich-review"); len(left) != 0 {
-		t.Errorf("%d messages left in the main queue: every message must be acknowledged", len(left))
-	}
+	assert.Empty(t, take(t, "enrich-review"), "every message must be acknowledged")
+}
+
+func TestTaskThatNeedsOpenLibraryIsCompletedFromTheFetchQueue(t *testing.T) {
+	enricher := &scriptedEnricher{}
+	_, cancel, stopped := startConsumer(t, enricher, time.Second)
+
+	send(t, "EnrichReview", "OL4W")
+
+	eventually(t, func() bool { return len(enricher.completed()) == 1 }, "task completed")
+	assert.Equal(t, []string{"OL4W"}, enricher.completed())
+	cancel()
+	<-stopped
+	assert.Empty(t, take(t, "enrich-review"), "main queue")
+	assert.Empty(t, take(t, "enrich-review.fetch"), "fetch queue")
 }
 
 func TestShutdownFinishesTasksInProgress(t *testing.T) {
@@ -170,15 +188,9 @@ func TestShutdownFinishesTasksInProgress(t *testing.T) {
 
 	cancel()
 	<-stopped
-	if got := enricher.completed(); len(got) != 1 {
-		t.Errorf("completed %v: the task in progress must finish", got)
-	}
-	if c.Ping(context.Background()) == nil {
-		t.Error("Ping must fail once the consumer has stopped")
-	}
-	if left := take(t, "enrich-review"); len(left) != 0 {
-		t.Errorf("%d messages left: the finished task must be acknowledged", len(left))
-	}
+	assert.Equal(t, []string{"OL3W"}, enricher.completed(), "the task in progress must finish")
+	assert.Error(t, c.Ping(context.Background()), "Ping must fail once the consumer has stopped")
+	assert.Empty(t, take(t, "enrich-review"), "the finished task must be acknowledged")
 }
 
 func TestSlowTaskIsGivenBackAfterTheGracePeriod(t *testing.T) {
@@ -189,9 +201,7 @@ func TestSlowTaskIsGivenBackAfterTheGracePeriod(t *testing.T) {
 
 	cancel()
 	<-stopped
-	if got := enricher.completed(); len(got) != 0 {
-		t.Errorf("completed %v, want nothing", got)
-	}
+	assert.Empty(t, enricher.completed())
 	var back []amqp.Delivery
 	eventually(t, func() bool {
 		back = append(back, take(t, "enrich-review")...)
@@ -200,31 +210,21 @@ func TestSlowTaskIsGivenBackAfterTheGracePeriod(t *testing.T) {
 }
 
 func TestMissingQueueIsReported(t *testing.T) {
-	c := New(Config{URL: rabbitURL, Concurrency: 1, ShutdownGrace: time.Second}, &scriptedEnricher{}, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	if _, err := admin.QueueDelete("enrich-review.retry.1h", false, false, false); err != nil {
-		t.Fatal(err)
-	}
+	c := New(Config{URL: rabbitURL, Concurrency: 1, FetchConcurrency: 1, ShutdownGrace: time.Second}, &scriptedEnricher{}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	_, err := admin.QueueDelete("enrich-review.retry.1h", false, false, false)
+	require.NoError(t, err)
 	defer admin.QueueDeclare("enrich-review.retry.1h", true, false, false, false, amqp.Table{
 		"x-queue-type": "quorum", "x-message-ttl": 3600000, "x-dead-letter-exchange": "book-review",
 		"x-dead-letter-routing-key": "enrich-review", "x-dead-letter-strategy": "at-least-once", "x-overflow": "reject-publish",
 	})
 
-	err := c.consume(context.Background())
-	if err == nil {
-		t.Fatal("want an error for the missing queue")
-	}
-	if c.Ping(context.Background()) == nil {
-		t.Error("Ping must fail when the consumer could not start")
-	}
+	require.Error(t, c.consume(context.Background()), "the missing queue must be reported")
+	assert.Error(t, c.Ping(context.Background()), "Ping must fail when the consumer could not start")
 }
 
 func TestUnreachableRabbitMQ(t *testing.T) {
 	c := New(Config{URL: "amqp://guest:guest@127.0.0.1:1/", Concurrency: 1, ShutdownGrace: time.Second}, &scriptedEnricher{}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	start := time.Now()
-	if err := c.consume(context.Background()); err == nil {
-		t.Fatal("want an error")
-	}
-	if time.Since(start) > 5*time.Second {
-		t.Errorf("giving up took %v", time.Since(start))
-	}
+	require.Error(t, c.consume(context.Background()))
+	assert.Less(t, time.Since(start), 5*time.Second, "giving up must be quick")
 }
